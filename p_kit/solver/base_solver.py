@@ -22,8 +22,8 @@ class Solver:
         self.seed = seed
         self._generator = self.backend.make_generator(seed)
 
-    def random(self, shape):
-        return self.backend.random(self._generator, shape)
+    def random(self, shape, dtype=None):
+        return self.backend.random(self._generator, shape, dtype=dtype)
 
     def solve(self, c, annealing_func=None, n_shots=1):
         raise NotImplementedError()

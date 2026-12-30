@@ -52,6 +52,10 @@ class TorchBackend(Backend):
     def xp(self):
         return torch
 
+    @property
+    def float_dtype(self):
+        return torch.promote_types(self.dtype, torch.float32)
+
     def asarray(self, array, dtype=None):
         return torch.as_tensor(
             array, dtype=dtype if dtype is not None else self.dtype,

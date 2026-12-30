@@ -36,6 +36,12 @@ class NumpyBackend(Backend):
     def xp(self):
         return np
 
+    @property
+    def float_dtype(self):
+        if self.dtype is None:
+            return None
+        return np.promote_types(self.dtype, np.float32)
+
     def asarray(self, array, dtype=None):
         return np.asarray(array, dtype=dtype if dtype is not None else self.dtype)
 

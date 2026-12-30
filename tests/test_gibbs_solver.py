@@ -15,7 +15,8 @@ import numpy as np
 import pytest
 from p_kit.backends import Backend, NumpyBackend
 from p_kit.psl.gates import ANDGate
-from p_kit.solver import GibbsSolver
+from p_kit.psl.p_circuit import PCircuit
+from p_kit.solver import CaSuDaSolver, GibbsSolver
 from p_kit.solver.annealing import constant, execute, linear
 
 
@@ -182,10 +183,41 @@ def test_backend_samples_boltzmann_distribution(backend):
     assert np.allclose(sampled, exact, atol=0.01)
 
 
-def test_execute_with_torch_backend():
+@pytest.mark.parametrize("n_shots", [1, 4])
+@pytest.mark.parametrize("cls", [CaSuDaSolver, GibbsSolver])
+def test_execute_with_torch_backend(cls, n_shots):
     """annealing.execute() takes the vectorized-shots path with Torch."""
-    solver = GibbsSolver(Nt=30, dt=0.1667, i0=0.9, seed=42,
-                         backend=_torch_backend("float32"))
-    samples = execute(solver, ANDGate(), constant, n_shots=4,
+    solver = cls(Nt=30, dt=0.1667, i0=0.9, seed=42,
+                 backend=_torch_backend("float32"))
+    samples = execute(solver, ANDGate(), constant, n_shots=n_shots,
                       n_last_samples=10)
-    assert samples.shape == (40, 3)
+    assert samples.shape == (n_shots * 10, 3)
+    assert set(np.unique(samples)).issubset({-1.0, 1.0})
+
+
+def _single_spin(h):
+    circuit = PCircuit(1)
+    circuit.h = np.array([h])
+    return circuit
+
+
+def test_integer_backend_keeps_fractional_scale():
+    """An integer dtype must not truncate i0, the currents or the energy."""
+    kwargs = dict(dt=0.1667, i0=0.9, seed=42,
+                  backend=NumpyBackend(dtype=np.int8))
+    shots = GibbsSolver(Nt=200, **kwargs).solve(_single_spin(1), n_shots=500)
+    assert np.mean(shots == 1) == pytest.approx(
+        1 / (1 + np.exp(-2 * 0.9)), abs=0.01)
+
+    all_I, all_m, E = GibbsSolver(Nt=20, **kwargs).solve(_single_spin(1))
+    assert np.allclose(all_I, 0.9)
+    assert np.allclose(E, 0.9 * all_m[:, 0])
+
+
+def test_half_precision_backend_keeps_rare_states():
+    """p = 0.99966 rounds to 1 in float16, which would never flip the spin."""
+    solver = GibbsSolver(Nt=100, dt=0.1667, i0=1, seed=42,
+                         backend=_torch_backend("float16"))
+    shots = solver.solve(_single_spin(4), n_shots=5000)
+    expected = shots.size / (1 + np.exp(8))  # about 168
+    assert np.sum(shots == -1) == pytest.approx(expected, rel=0.4)

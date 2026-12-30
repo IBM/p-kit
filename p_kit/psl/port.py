@@ -14,6 +14,27 @@ def _add_coupling_sparse(J_global, i, j, weight):
 class ConnectionStrategy(ABC):
     """Base strategy for port connections in quantum circuits."""
 
+    # Whether synthesizing a connection from one end already couples both
+    # directions. Declaring it from the other end too then adds nothing.
+    symmetric = False
+
+    def assign_global_index(
+        self,
+        source_port: "Port",
+        target_port: "Port",
+        port_count: int,
+        port_to_global: Dict["Port", int],
+    ) -> int:
+        """Declare whether the two ports share a global index.
+
+        Synthesis calls this on copies of the ports to see whether both end up
+        with the same ``global_index``, and then numbers the real ports itself.
+        By default only the source port is assigned, so nothing is shared.
+        """
+        source_port.global_index = port_count
+        port_to_global[source_port] = port_count
+        return port_count + source_port.width
+
     @abstractmethod
     def synthesize_connection_sparse(
         self, source_idx: int, target_idx: int, J_global: Dict[int, Dict[int, float]]
@@ -45,6 +66,15 @@ class ConnectionStrategy(ABC):
 class NoCopyConnection(ConnectionStrategy):
     """Direct connection between ports with shared global index."""
 
+    symmetric = True
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        source_port.global_index = port_count
+        target_port.global_index = port_count
+        port_to_global[source_port] = port_count
+        port_to_global[target_port] = port_count
+        return port_count + source_port.width
+
     def synthesize_connection_sparse(
         self, source_idx: int, target_idx: int, J_global: Dict[int, Dict[int, float]]
     ) -> None:
@@ -64,6 +94,8 @@ class NoCopyConnection(ConnectionStrategy):
 class VanillaCopyConnection(ConnectionStrategy):
     """Standard copy connection with weight 1.0."""
 
+    symmetric = True
+
     def synthesize_connection_sparse(
         self, source_idx: int, target_idx: int, J_global: Dict[int, Dict[int, float]]
     ) -> None:
@@ -82,6 +114,8 @@ class VanillaCopyConnection(ConnectionStrategy):
 
 class WeightedCopyConnection(ConnectionStrategy):
     """Copy connection with customizable weight."""
+
+    symmetric = True
 
     def __init__(self, weight: float):
         self.weight = weight
@@ -132,6 +166,19 @@ class Port:
     # hash a port before its attributes are restored.
     _connections: List = field(default_factory=list)
 
+    def __setstate__(self, state):
+        """Restore a copied or pickled port.
+
+        Ports pickled before `_connections` became a list hold their only
+        connection in `_connected_port` and `_connection_strategy`.
+        """
+        self.__dict__.update(state)
+        if not isinstance(state.get("_connections"), list):
+            strategy = state.get("_connection_strategy")
+            self._connections = (
+                [(state["_connected_port"], strategy)] if strategy else []
+            )
+
     @property
     def global_indices(self) -> List[int]:
         """Returns all global indices covered by this port (one per bit)."""
@@ -167,7 +214,9 @@ class Port:
         Establishes a connection between this port and another port.
 
         A port can be connected to several others. Connecting it again to the
-        same port replaces the earlier connection.
+        same port replaces the earlier connection. Declaring a built-in
+        connection from both ends counts once; if the two ends disagree on
+        the weight, the port registered last in the module decides.
 
         Args:
             other_port (Port): Target port to connect to

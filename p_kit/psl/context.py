@@ -1,6 +1,7 @@
 from .port import *
 from .port import _add_coupling_sparse
 from collections import defaultdict
+from copy import copy
 from typing import Dict, List, Tuple, Union, Any
 import numpy as np
 
@@ -11,14 +12,14 @@ class ModuleContext:
         self.port_to_global: Dict[Port, int] = {}
 
     def register_instance(self, instance: Any):
-        if instance not in self.instances:
+        # Compare identity: distinct gates may be equal, e.g. dataclasses.
+        if all(existing is not instance for existing in self.instances):
             self.instances.append(instance)
 
     def register_submodule(self, submodule: Any):
         """Flatten a sub-module's instances into this context."""
         for instance in submodule._context.instances:
-            if instance not in self.instances:
-                self.instances.append(instance)
+            self.register_instance(instance)
 
     def reset_indices(self):
         """Reset all global indices before synthesis."""
@@ -30,15 +31,16 @@ class ModuleContext:
     def assign_global_indices(self) -> int:
         """Assigns global indices to all ports in registered instances.
 
-        Ports linked by NoCopyConnection, directly or through other ports and
-        in either direction, form one group that shares a single global index.
+        Ports linked by a strategy that shares indices (NoCopyConnection, or
+        a custom one), directly or through other ports and in either
+        direction, form one group with a single global index.
         """
         ports = [p for inst in self.instances for p in self.get_circuit_ports(inst)]
 
         shared = defaultdict(list)
         for port in ports:
             for other, strategy in port._connections:
-                if isinstance(strategy, NoCopyConnection):
+                if self._shares_index(port, other, strategy):
                     shared[port].append(other)
                     shared[other].append(port)
 
@@ -56,6 +58,17 @@ class ModuleContext:
                 group.extend(shared[member])
             port_count += port.width
         return port_count
+
+    @staticmethod
+    def _shares_index(port, other, strategy) -> bool:
+        """Try the strategy on copies to see if it gives both ports one index."""
+        source, target = copy(port), copy(other)
+        source.global_index = target.global_index = None
+        strategy.assign_global_index(source, target, 0, {})
+        return (
+            source.global_index is not None
+            and source.global_index == target.global_index
+        )
 
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]
@@ -139,17 +152,24 @@ class ModuleContext:
 
     def _process_connections(self, J_global, format: str):
         """Process connections between instances."""
+        connections = {}
         for instance in self.instances:
             for port in self.get_circuit_ports(instance):
                 for other_port, strategy in port._connections:
-                    if other_port.global_index is None:
-                        continue
-                    if port.global_index == other_port.global_index:
-                        continue  # one p-bit: a self-coupling has no effect
-                    for bit in range(port.width):
-                        strategy.synthesize_connection(
-                            port.global_index + bit,
-                            other_port.global_index + bit,
-                            J_global,
-                            format,
-                        )
+                    pair = (port, other_port)
+                    # Both ends may declare the same connection: count it once.
+                    key = frozenset(pair) if getattr(strategy, "symmetric", False) else pair
+                    connections[key] = (port, other_port, strategy)
+
+        for port, other_port, strategy in connections.values():
+            if other_port.global_index is None:
+                continue
+            if port.global_index == other_port.global_index:
+                continue  # one p-bit: a self-coupling has no effect
+            for bit in range(port.width):
+                strategy.synthesize_connection(
+                    port.global_index + bit,
+                    other_port.global_index + bit,
+                    J_global,
+                    format,
+                )

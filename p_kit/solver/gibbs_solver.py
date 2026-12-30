@@ -48,13 +48,17 @@ class GibbsSolver(Solver):
         backend = self.backend
         xp = backend.xp
         n_pbits = c.n_pbits
+        # The backend's dtype may be an integer or half-precision type, which
+        # suits the +/-1 states but would truncate the annealing scale or round
+        # a probability near 1 up to 1. Everything else uses this wider dtype.
+        dtype = backend.float_dtype
 
         with backend.no_grad():
-            J = backend.asarray(c.J)
-            h = backend.asarray(c.h).reshape(-1)  # Ensure h is 1D for proper broadcasting
+            J = backend.asarray(c.J, dtype=dtype)
+            h = backend.asarray(c.h, dtype=dtype).reshape(-1)  # Ensure h is 1D for proper broadcasting
 
             # m is (n_shots, n_pbits) — works for n_shots=1 too
-            m = xp.sign(0.5 - self.random((n_shots, n_pbits)))
+            m = xp.sign(0.5 - self.random((n_shots, n_pbits), dtype=dtype))
 
             # Unscaled local field per shot, kept in sync with m via a cheap
             # incremental update on each single-p-bit flip (see below) rather
@@ -64,11 +68,11 @@ class GibbsSolver(Solver):
             field = m @ J + h
 
             all_m = backend.zeros((self.Nt, n_shots, n_pbits))
-            all_I = backend.zeros((self.Nt, n_pbits))
-            E = backend.zeros((self.Nt,))
+            all_I = backend.zeros((self.Nt, n_pbits), dtype=dtype)
+            E = backend.zeros((self.Nt,), dtype=dtype)
 
             for run in range(self.Nt):
-                a = backend.asarray(annealing_func(self, run))
+                a = backend.asarray(annealing_func(self, run), dtype=dtype)
                 # Pre-sweep field: the drive that seeds this step's transition,
                 # recorded as all_I[run] to match CaSuDaSolver's convention
                 # that all_I[run] is the current which produced all_m[run].
@@ -76,10 +80,10 @@ class GibbsSolver(Solver):
 
                 for idx in backend.permutation(self._generator, n_pbits):
                     p = 1 / (1 + xp.exp(-2 * a * field[:, idx]))
-                    u = self.random(n_shots)
+                    u = self.random((n_shots,), dtype=dtype)
                     # Cast via the backend: where(cond, 1.0, -1.0) would use
-                    # Torch's default dtype instead of the backend's.
-                    new = 2 * backend.asarray(u < p) - 1
+                    # Torch's default dtype instead of ours.
+                    new = 2 * backend.asarray(u < p, dtype=dtype) - 1
                     delta = new - m[:, idx]
                     m[:, idx] = new
                     # J is symmetric, so column idx == row idx; flipping p-bit

@@ -3,6 +3,7 @@
 import copy
 import itertools
 import pickle
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -209,3 +210,128 @@ def test_aliased_gate_is_counted_once():
     J, h = build(setup).synthesize(format="dense")
     assert np.array_equal(J, ANDGate.J)
     assert np.array_equal(h, ANDGate.h)
+
+
+def test_equal_gates_are_both_registered():
+    @psl.pcircuit(n_pbits=1)
+    @dataclass
+    class Bit:
+        label: str = "bit"
+        port = psl.Port("port")
+
+    @psl.module
+    class Pair:
+        def __init__(self):
+            self.bit1, self.bit2 = Bit(), Bit()
+
+    @psl.module
+    class Nested:
+        def __init__(self):
+            self.pair = Pair()
+
+    pair = Pair()
+    assert pair.bit1 == pair.bit2
+    for circuit in (pair, Nested()):
+        J, _ = circuit.synthesize(format="dense")
+        assert J.shape == (2, 2)
+
+
+@pytest.mark.parametrize(
+    "strategy, weight",
+    [(psl.VanillaCopyConnection(), 1.0), (psl.WeightedCopyConnection(0.5), 0.5)],
+)
+def test_connection_declared_from_both_ends_counts_once(strategy, weight):
+    def setup(self):
+        self.gate1 = ANDGate()
+        self.gate2 = ANDGate()
+        self.gate1.output.connect(self.gate2.input1, strategy)
+        self.gate2.input1.connect(self.gate1.output, strategy)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    i = circuit.gate1.output.global_index
+    j = circuit.gate2.input1.global_index
+    assert J[i, j] == J[j, i] == weight
+    assert_formats_agree(circuit)
+
+
+class CustomConnection(psl.ConnectionStrategy):
+    """Couples one way only, and leaves index assignment to the base class."""
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        return super().assign_global_index(
+            source_port, target_port, port_count, port_to_global
+        )
+
+    def synthesize_connection_sparse(self, source_idx, target_idx, J_global):
+        J_global.setdefault(source_idx, {})[target_idx] = 2.0
+
+    def synthesize_connection_dense(self, source_idx, target_idx, J_global):
+        J_global[source_idx, target_idx] = 2.0
+
+
+class CustomSharedConnection(CustomConnection):
+    """Shares one index, without deriving from NoCopyConnection."""
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        for port in (source_port, target_port):
+            port.global_index = port_count
+            port_to_global[port] = port_count
+        return port_count + source_port.width
+
+
+@pytest.mark.parametrize("source", ["driver", "loads"])
+def test_custom_strategy_can_share_an_index(source):
+    def setup(self):
+        self.driver = ANDGate()
+        self.load1 = ANDGate()
+        self.load2 = ANDGate()
+        for load in (self.load1, self.load2):
+            ends = [self.driver.output, load.input1]
+            if source == "loads":
+                ends.reverse()
+            ends[0].connect(ends[1], CustomSharedConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert J.shape == (7, 7)
+    shared = {circuit.driver.output.global_index, circuit.load1.input1.global_index,
+              circuit.load2.input1.global_index}
+    assert len(shared) == 1
+    assert_formats_agree(circuit)
+
+
+def test_custom_one_way_strategy_keeps_both_directions():
+    def setup(self):
+        self.gate1 = ANDGate()
+        self.gate2 = ANDGate()
+        self.gate1.output.connect(self.gate2.input1, CustomConnection)
+        self.gate2.input1.connect(self.gate1.output, CustomConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert J.shape == (6, 6)
+    i = circuit.gate1.output.global_index
+    j = circuit.gate2.input1.global_index
+    assert J[i, j] == J[j, i] == 2.0
+    assert_formats_agree(circuit)
+
+
+def test_unpickling_ports_from_before_connections_was_a_list():
+    wire1, wire2 = Wire(), Wire()
+    wire1.right.connect(wire2.left, psl.NoCopyConnection)
+    for wire in (wire1, wire2):
+        for port in (wire.left, wire.right):
+            # What such ports hold: an unused dict next to the attributes
+            # _connected_port and _connection_strategy, set by connect().
+            port._connections = {}
+
+    restored1, restored2 = pickle.loads(pickle.dumps((wire1, wire2)))
+
+    def setup(self):
+        self.wire1, self.wire2 = restored1, restored2
+
+    J, _ = build(setup).synthesize(format="dense")
+    assert J.shape == (3, 3)
+    assert restored1.right.global_index == restored2.left.global_index
+    assert restored2.right._connections == []

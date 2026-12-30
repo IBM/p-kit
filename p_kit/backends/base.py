@@ -42,6 +42,13 @@ class Backend(ABC):
     def xp(self):
         """The array-library namespace (numpy, cupy, torch, ...)."""
 
+    @property
+    def float_dtype(self):
+        """Dtype for fractional quantities such as probabilities. Backends
+        whose dtype may be an integer or half-precision type widen it here to
+        at least float32; None means the library's default."""
+        return getattr(self, "dtype", None)
+
     @abstractmethod
     def asarray(self, array, dtype=None):
         """Host array/circuit data -> backend-native array."""
