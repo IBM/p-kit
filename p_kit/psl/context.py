@@ -17,17 +17,18 @@ class _IndexMap(dict):
     without going through all ports.
     """
 
-    # dict's own versions of these would bypass __setitem__ and __delitem__.
+    # dict's own versions of these would bypass __setitem__.
     update = MutableMapping.update
     setdefault = MutableMapping.setdefault
-    popitem = MutableMapping.popitem
-    clear = MutableMapping.clear
 
     def __init__(self):
         super().__init__()
-        self.given: Dict[int, int] = {}  # every index given to a port -> width
+        # Every index given to a port -> width of the widest one.
+        self.given: Dict[int, int] = {}
         self.end = 0  # the first index after those
         self.changes = None  # ports a strategy changes -> their index before
+        self.overlaps = False  # whether ports of different widths may overlap
+        self._inside = set()  # indices given out of order, e.g. inside a wide port
         self._ports = defaultdict(list)  # index -> ports; some may have left
         self._merged: Dict[int, int] = {}  # index -> the one that replaced it
         self._lowest: Dict[int, int] = {}  # index -> lowest one merged into it
@@ -40,27 +41,40 @@ class _IndexMap(dict):
         old = self.get(port)
         if index == old:
             return
-        if self.changes is not None:
-            self.changes.setdefault(port, old)
+        self._note_change(port, old)
         self.give(port, index)
         self._ports[index].append(port)
         super().__setitem__(port, index)
 
     def __delitem__(self, port):
-        if self.changes is not None:
-            self.changes.setdefault(port, self.get(port))
-        super().__delitem__(port)
+        self.pop(port)
 
     def pop(self, port, *default):
-        if default and port not in self:
-            return default[0]
-        index = self[port]
-        del self[port]
-        return index
+        if port in self:
+            self._note_change(port, self[port])
+        return super().pop(port, *default)
+
+    def popitem(self):
+        port, index = super().popitem()
+        self._note_change(port, index)
+        return port, index
+
+    def clear(self):
+        while self:
+            self.popitem()
+
+    def _note_change(self, port, old):
+        if self.changes is not None:
+            self.changes.setdefault(port, old)
 
     def give(self, port, index):
         """Record that a port was given an index, even if it doesn't keep it."""
-        self.given.setdefault(index, port.width)
+        width = self.given.get(index)
+        if index < self.end and width != port.width:
+            self.overlaps = True
+            if width is None:
+                self._inside.add(index)
+        self.given[index] = max(width or 0, port.width)
         self.end = max(self.end, index + port.width)
 
     def place(self, port, index):
@@ -77,12 +91,24 @@ class _IndexMap(dict):
         return self._lowest.get(index, index)
 
     def merge(self, index1, index2):
-        """Turn two indices into one, moving the ports of the smaller group."""
+        """Turn two indices into one, moving the ports of the smaller group.
+
+        If ports of different widths overlap, an index that is tied to others
+        stays: one inside a wider port, or a wide port with others inside. Next
+        comes the wider one, as the bits after the other may not be free.
+        """
         index1, index2 = self.current(index1), self.current(index2)
         if index1 == index2:
             return
-        kept, dropped = sorted(
-            (index1, index2), key=lambda i: (-len(self._ports[i]), i))
+        if self.overlaps:
+            def rank(i):
+                end = i + self.given[i]
+                tied = i in self._inside or (
+                    end > i + 1 and any(i < j < end for j in self._inside))
+                return not tied, -self.given[i], self.lowest(i)
+        else:
+            def rank(i): return -len(self._ports[i]), i
+        kept, dropped = sorted((index1, index2), key=rank)
         self._merged[dropped] = kept
         self._lowest[kept] = min(self.lowest(kept), self.lowest(dropped))
         for port in self._ports.pop(dropped):
@@ -151,7 +177,7 @@ class ModuleContext:
                 self._follow_links(port, shared)
                 port_count += port.width
         if has_hooks:
-            port_count -= self._close_gaps(shared)
+            port_count = self._renumber(port_count, shared)
         self.port_to_global = dict(placed)
         return port_count
 
@@ -226,10 +252,9 @@ class ModuleContext:
             self._follow_links(p, shared)
         return max(new_count, placed.end)
 
-    def _close_gaps(self, shared) -> int:
-        """Renumber the ports to close the gaps left by indices that were given
-        to a port but that none has in the end. Returns the number of indices
-        removed."""
+    def _renumber(self, port_count, shared) -> int:
+        """Close the gaps left by indices that were given to a port but that none
+        has in the end. Returns the number of indices that remain."""
         placed = self.port_to_global
         for port in list(placed):
             # A strategy may have moved a port without updating the map.
@@ -238,33 +263,36 @@ class ModuleContext:
                 placed.place(port, placed[port] if index is None else index)
                 self._follow_links(port, shared)
 
-        # Work on ranges, as a port can be very wide. An edge is a position and
-        # the change there in the number of ranges given and in use.
-        used = {placed.lowest(index): port.width for port, index in placed.items()}
-        edges = []
-        for index, width in placed.given.items():
-            edges += [(index, 1, 0), (index + width, -1, 0)]
-        for index, width in used.items():
-            edges += [(index, 0, 1), (index + width, 0, -1)]
-        edges.sort()
-
-        gap_ends, removed = [0], [0]
-        n_given = n_used = previous = 0
-        for position, given_change, used_change in edges:
-            if n_given and not n_used and position > previous:
-                gap_ends.append(position)
-                removed.append(removed[-1] + position - previous)
-            n_given += given_change
-            n_used += used_change
-            previous = position
-
-        final = {}
+        # Work on ranges, as a port can be very wide: [order, start, end] each.
+        # Ports that overlap are in the same range, and so stay aligned.
+        widths: Dict[int, int] = {}
         for port, index in placed.items():
-            index = placed.lowest(index)
-            final[port] = index - removed[bisect_right(gap_ends, index) - 1]
-        for port, index in final.items():
-            placed.place(port, index)
-        return removed[-1]
+            widths[index] = max(widths.get(index, 0), port.width)
+        ranges: List[List[int]] = []
+        for start in sorted(widths):
+            order, end = placed.lowest(start), start + widths[start]
+            if ranges and start < ranges[-1][2]:
+                ranges[-1][0] = min(ranges[-1][0], order)
+                ranges[-1][2] = max(ranges[-1][2], end)
+            else:
+                ranges.append([order, start, end])
+
+        # A strategy may count indices that it gives to no port: keep those.
+        free = 0
+        for start in [*sorted(placed.given), port_count]:
+            if free < start:
+                ranges.append([free, free, start])
+            free = max(free, start + placed.given.get(start, 0))
+
+        new_starts, count = {}, 0
+        for _, start, end in sorted(ranges):
+            new_starts[start] = count
+            count += end - start
+        starts = sorted(new_starts)
+        for port, index in list(placed.items()):
+            start = starts[bisect_right(starts, index) - 1]
+            placed.place(port, new_starts[start] + index - start)
+        return count
 
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]

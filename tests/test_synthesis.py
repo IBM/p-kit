@@ -3,6 +3,7 @@
 import copy
 import itertools
 import pickle
+import random
 import tracemalloc
 from dataclasses import dataclass
 
@@ -736,3 +737,163 @@ def test_wide_ports_do_not_take_memory_per_bit(strategy):
     shares = strategy in (psl.NoCopyConnection, CustomSharedConnection)
     assert size == (width if shares else 2 * width)
     assert peak < 100_000
+
+
+def make_bus(bias):
+    @psl.pcircuit(n_pbits=len(bias))
+    class Bus:
+        J = np.zeros((len(bias), len(bias)))
+        h = np.array(bias, dtype=float).reshape(-1, 1)
+        port = psl.Port("port", width=len(bias))
+
+    return Bus()
+
+
+class TapConnection(CustomConnection):
+    """Gives both ends an index, and puts a third port on a bit of the source."""
+
+    def __init__(self, tap, bit, tap_first=False):
+        self.tap, self.bit, self.tap_first = tap, bit, tap_first
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        if source_port in port_to_global:
+            start = port_to_global[source_port]
+        else:
+            start, port_count = port_count, port_count + source_port.width
+        writes = [(source_port, start), (self.tap, start + self.bit)]
+        if target_port not in port_to_global:
+            writes.append((target_port, port_count))
+            port_count += target_port.width
+        for port, index in reversed(writes) if self.tap_first else writes:
+            port.global_index = port_to_global[port] = index
+        return port_count
+
+    def synthesize_connection_sparse(self, source_idx, target_idx, J_global):
+        pass
+
+    def synthesize_connection_dense(self, source_idx, target_idx, J_global):
+        pass
+
+
+def build_buses(biases, link):
+    def setup(self):
+        self.buses = [make_bus(bias) for bias in biases]
+        for i, bus in enumerate(self.buses):
+            setattr(self, f"bus{i}", bus)
+        link(*(bus.port for bus in self.buses))
+
+    circuit = build(setup)
+    _, h = circuit.synthesize(format="dense")
+    assert_formats_agree(circuit)
+    return h.ravel().tolist()
+
+
+@pytest.mark.parametrize("tap_first", [False, True])
+@pytest.mark.parametrize("bit, expected", [(0, [17, 2, 4, 8]), (1, [1, 18, 4, 8])])
+def test_one_bit_port_on_a_bus_keeps_the_other_bits_apart(bit, expected, tap_first):
+    def link(bus1, bus2, single):
+        bus1.connect(bus2, TapConnection(single, bit, tap_first))
+
+    assert build_buses([[1, 2], [4, 8], [16]], link) == expected
+
+
+@pytest.mark.parametrize("bit", [0, 1])
+@pytest.mark.parametrize("merge_again", [False, True])
+def test_one_bit_port_on_a_merged_bus(merge_again, bit):
+    """bus1 joins a larger group, which was placed after it, and is tapped then."""
+
+    class TapPlacedBus(CustomConnection):
+        def __init__(self, single):
+            self.single = single
+
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            single = self.single
+            single.global_index = port_to_global[single] = port_to_global[target] + bit
+            return super().assign_global_index(source, target, port_count, port_to_global)
+
+    def link(bus1, bus2, bus3, spare, single):
+        bus1.connect(spare, AssignBothConnection)
+        bus2.connect(bus3, CustomSharedConnection)
+        bus3.connect(bus1, CustomSharedConnection)
+        spare.connect(bus1, TapPlacedBus(single))
+        if merge_again:
+            spare.connect(bus2, CustomSharedConnection)
+
+    h = build_buses([[1, 2], [4, 8], [16, 32], [1024, 2048], [256]], link)
+    bus = [21, 42]
+    bus[bit] += 256
+    assert h == ([bus[0] + 1024, bus[1] + 2048] if merge_again else [*bus, 1024, 2048])
+
+
+@pytest.mark.parametrize("strategy", [CustomSharedConnection, psl.NoCopyConnection])
+@pytest.mark.parametrize("bit, expected", [(0, [25, 2]), (1, [1, 26])])
+def test_sharing_a_port_that_is_on_a_bus_keeps_it_there(bit, expected, strategy):
+    """The other port was placed first, but it is the one that can move."""
+
+    def link(first, other, bus, spare, single, last):
+        first.connect(other, CustomConnection)
+        bus.connect(spare, TapConnection(single, bit))
+        single.connect(first, strategy)
+
+    h = build_buses([[8], [32], [1, 2], [64, 128], [16], [256]], link)
+    assert sorted(h) == sorted([*expected, 32, 64, 128, 256])
+
+
+def test_sharing_with_a_one_bit_port_moves_it_to_the_bus():
+    """The bus needs two consecutive bits, so it can't join the earlier port."""
+
+    class ShareFirstBit(CustomConnection):
+        def __init__(self, bus):
+            self.bus = bus
+
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            for port in (source, target, self.bus):
+                port.global_index = port_to_global[port] = port_count
+            return port_count + self.bus.width
+
+    def link(single, other, late, bus):
+        single.connect(other, CustomConnection)
+        late.connect(single, ShareFirstBit(bus))
+
+    assert build_buses([[1], [2], [4], [8, 16]], link) == [13, 16, 2]
+
+
+def test_mapping_behaves_like_a_dict():
+    """Strategies may use any dict method, including popitem(), last in first out."""
+    rng = random.Random(0)
+    ports = [Bit().port for _ in range(8)]
+
+    def result(mapping, action):
+        try:
+            return action(mapping)
+        except KeyError:
+            return KeyError
+
+    def ior(mapping, items):
+        mapping |= items
+
+    for _ in range(200):
+        tracked, plain = context._IndexMap(), {}
+        for _ in range(20):
+            port, index = rng.choice(ports), rng.randrange(20)
+            items = {p: rng.randrange(20) for p in rng.sample(ports, 2)}
+            action = rng.choice([
+                lambda m: m.__setitem__(port, index),
+                lambda m: m.__delitem__(port),
+                lambda m: m.setdefault(port, index),
+                lambda m: m.pop(port),
+                lambda m: m.pop(port, None),
+                lambda m: m.popitem(),
+                lambda m: m.update(items),
+                lambda m: m.update(list(items.items())),
+                lambda m: ior(m, items),
+                lambda m: m.clear() if index == 0 else None,
+            ])
+            tracked.changes, before = {}, dict(plain)
+            assert result(tracked, action) == result(plain, action)
+            assert list(tracked.items()) == list(plain.items())
+            for p in ports:
+                if plain.get(p) != before.get(p):
+                    assert tracked.changes[p] == before.get(p)
+                elif p not in before:
+                    assert p not in tracked.changes
