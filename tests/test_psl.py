@@ -510,3 +510,24 @@ def test_half_adder_truth_table():
         assert carry_result == expected_carry
 
 
+
+
+def test_gate_instances_do_not_share_parameters():
+    """Editing one gate's h/J leaves other gates, old and new, untouched."""
+    h, J = ANDGate().h.copy(), ANDGate().J.copy()
+    edited, existing = ANDGate(), ANDGate()
+    edited.h[0] = 10
+    edited.set_weight(0, 1, 5)
+
+    for gate in (existing, ANDGate()):
+        assert np.array_equal(gate.h, h)
+        assert np.array_equal(gate.J, J)
+
+
+def test_gate_parameters_accept_fractional_values():
+    """Gates declared with integer matrices don't truncate later edits."""
+    gate = ANDGate()
+    gate.h[0] = 0.5
+    gate.set_weight(0, 1, 0.5)
+    assert gate.h[0] == 0.5
+    assert gate.J[0, 1] == gate.J[1, 0] == 0.5

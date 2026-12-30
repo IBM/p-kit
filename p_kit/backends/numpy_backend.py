@@ -48,6 +48,9 @@ class NumpyBackend(Backend):
     def random(self, generator, shape, dtype=None):
         return generator.random(shape)
 
+    def permutation(self, generator, n):
+        return generator.permutation(n).tolist()
+
     def to_numpy(self, array):
         return array
 

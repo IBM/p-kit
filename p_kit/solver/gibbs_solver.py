@@ -49,50 +49,52 @@ class GibbsSolver(Solver):
         xp = backend.xp
         n_pbits = c.n_pbits
 
-        J = backend.asarray(c.J)
-        h = backend.asarray(c.h).reshape(-1)  # Ensure h is 1D for proper broadcasting
+        with backend.no_grad():
+            J = backend.asarray(c.J)
+            h = backend.asarray(c.h).reshape(-1)  # Ensure h is 1D for proper broadcasting
 
-        # m is (n_shots, n_pbits) — works for n_shots=1 too
-        m = xp.sign(0.5 - self.random((n_shots, n_pbits)))
+            # m is (n_shots, n_pbits) — works for n_shots=1 too
+            m = xp.sign(0.5 - self.random((n_shots, n_pbits)))
 
-        # Unscaled local field per shot, kept in sync with m via a cheap
-        # incremental update on each single-p-bit flip (see below) rather
-        # than recomputing the full m @ J product on every one of the
-        # n_pbits flips within a sweep. This also lets the energy below be
-        # computed in O(n_pbits) instead of the O(n_pbits^2) of m @ J @ m.
-        field = m @ J + h
+            # Unscaled local field per shot, kept in sync with m via a cheap
+            # incremental update on each single-p-bit flip (see below) rather
+            # than recomputing the full m @ J product on every one of the
+            # n_pbits flips within a sweep. This also lets the energy below be
+            # computed in O(n_pbits) instead of the O(n_pbits^2) of m @ J @ m.
+            field = m @ J + h
 
-        all_m = xp.zeros((self.Nt, n_shots, n_pbits))
-        all_I = xp.zeros((self.Nt, n_pbits))
-        E = xp.zeros(self.Nt)
+            all_m = backend.zeros((self.Nt, n_shots, n_pbits))
+            all_I = backend.zeros((self.Nt, n_pbits))
+            E = backend.zeros((self.Nt,))
 
-        for run in range(self.Nt):
-            a = annealing_func(self, run)
-            # Pre-sweep field: the drive that seeds this step's transition,
-            # recorded as all_I[run] to match CaSuDaSolver's convention
-            # that all_I[run] is the current which produced all_m[run].
-            all_I[run] = (a * field)[0]
+            for run in range(self.Nt):
+                a = backend.asarray(annealing_func(self, run))
+                # Pre-sweep field: the drive that seeds this step's transition,
+                # recorded as all_I[run] to match CaSuDaSolver's convention
+                # that all_I[run] is the current which produced all_m[run].
+                all_I[run] = (a * field)[0]
 
-            for idx in self._generator.permutation(n_pbits):
-                idx = int(idx)
-                p = 1 / (1 + xp.exp(-2 * a * field[:, idx]))
-                u = self.random(n_shots)
-                new = xp.where(u < p, 1.0, -1.0)
-                delta = new - m[:, idx]
-                m[:, idx] = new
-                # J is symmetric, so column idx == row idx; flipping p-bit
-                # idx by `delta` shifts every p-bit's field by delta * J[idx].
-                field = field + delta[:, None] * J[idx, :]
+                for idx in backend.permutation(self._generator, n_pbits):
+                    p = 1 / (1 + xp.exp(-2 * a * field[:, idx]))
+                    u = self.random(n_shots)
+                    # Cast via the backend: where(cond, 1.0, -1.0) would use
+                    # Torch's default dtype instead of the backend's.
+                    new = 2 * backend.asarray(u < p) - 1
+                    delta = new - m[:, idx]
+                    m[:, idx] = new
+                    # J is symmetric, so column idx == row idx; flipping p-bit
+                    # idx by `delta` shifts every p-bit's field by delta * J[idx].
+                    field = field + delta[:, None] * J[idx, :]
 
-            all_m[run] = m
-            # E = i0*(m@h + 0.5*m@J@m); since field = m@J+h, m@J@m reduces
-            # to (field-h)@m, so E = 0.5*i0*m@(h+field) — O(n_pbits) using
-            # the field already maintained above, no O(n_pbits^2) matmul.
-            E[run] = 0.5 * self.i0 * xp.dot(m[0], h + field[0])
+                all_m[run] = m
+                # E = i0*(m@h + 0.5*m@J@m); since field = m@J+h, m@J@m reduces
+                # to (field-h)@m, so E = 0.5*i0*m@(h+field) — O(n_pbits) using
+                # the field already maintained above, no O(n_pbits^2) matmul.
+                E[run] = 0.5 * self.i0 * xp.dot(m[0], h + field[0])
 
-        all_I = backend.to_numpy(all_I)
-        all_m = backend.to_numpy(all_m)
-        E = backend.to_numpy(E)
+            all_I = backend.to_numpy(all_I)
+            all_m = backend.to_numpy(all_m)
+            E = backend.to_numpy(E)
 
         if n_shots == 1:
             return all_I, all_m[:, 0, :], E

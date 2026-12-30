@@ -1,6 +1,8 @@
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
 
+import numpy as np
+
 
 class Backend(ABC):
     """Adapter between the CSD solver algorithm and a specific array
@@ -57,6 +59,13 @@ class Backend(ABC):
     @abstractmethod
     def random(self, generator, shape, dtype=None):
         """Draw uniform [0, 1) samples of `shape` from `generator`."""
+
+    def permutation(self, generator, n):
+        """Random order of range(n) drawn from `generator`, as a host-side
+        sequence of ints (it drives Python-level indexing). The default
+        argsorts uniform draws, for libraries whose generator has no
+        permutation method (e.g. CuPy)."""
+        return np.argsort(self.to_numpy(self.random(generator, (n,)))).tolist()
 
     @abstractmethod
     def to_numpy(self, array):

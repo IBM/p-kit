@@ -81,6 +81,11 @@ class TorchBackend(Backend):
             x = x.to(self.torch_device)
         return x
 
+    def permutation(self, generator, n):
+        return torch.randperm(
+            n, generator=generator, device=self.rng_device
+        ).tolist()
+
     def to_numpy(self, array):
         return array.cpu().numpy()
 
