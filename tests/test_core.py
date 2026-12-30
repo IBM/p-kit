@@ -64,3 +64,42 @@ def test_casuda_half_precision_backend_keeps_rare_flips():
     )
     assert np.any(half == -1)
     assert np.array_equal(half, single)
+
+
+@pytest.mark.parametrize("n_shots", [1, 4])
+@pytest.mark.parametrize("path", ["loop", "sparse", "compiled"])
+@pytest.mark.parametrize("dtype", [np.int8, np.float16, np.float32])
+def test_casuda_return_final_uses_backend_dtype(dtype, path, n_shots):
+    if path == "compiled":
+        pytest.importorskip("numba")
+    solver = CaSuDaSolver(
+        Nt=20, dt=0.1667, i0=0.9, seed=42, use_sparse=path == "sparse",
+        backend=NumpyBackend(dtype=dtype, compile=path == "compiled"),
+    )
+    final = solver.solve(ANDGate(), n_shots=n_shots, return_final=True)
+    assert final.dtype == dtype
+    assert final.shape == ((3,) if n_shots == 1 else (n_shots, 3))
+    assert set(np.unique(final)).issubset({-1, 1})
+
+
+def test_casuda_half_precision_torch_keeps_backend_dtype():
+    """The final state and bias_func's arguments stay in float16."""
+    torch = pytest.importorskip("torch")
+    from p_kit.backends import TorchBackend
+
+    W = 0.5 * torch.eye(3, dtype=torch.float16)
+
+    def bias(run, m, m_filt):
+        assert m.dtype == m_filt.dtype == torch.float16
+        return m @ W + m_filt @ W  # Torch refuses to mix dtypes here
+
+    def solve(**kwargs):
+        solver = CaSuDaSolver(
+            Nt=20, dt=0.1667, i0=0.9, seed=42,
+            backend=TorchBackend(device="cpu", dtype=torch.float16),
+        )
+        return solver.solve(ANDGate(), n_shots=4, bias_func=bias, **kwargs)
+
+    final, trajectory = solve(return_final=True), solve()
+    assert final.dtype == trajectory.dtype == np.float16
+    assert np.array_equal(final, trajectory[-1])

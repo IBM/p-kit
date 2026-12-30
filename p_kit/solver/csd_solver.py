@@ -274,9 +274,9 @@ class CaSuDaSolver(Solver):
             )
 
         if return_final and (self.use_numba or self.use_sparse):
-            return self._solve_final_fast(
+            return self.backend.asarray(self._solve_final_fast(
                 c, annealing_func, n_shots, bias_func, initial_state
-            )
+            ))
 
         # credit: https://www.purdue.edu/p-bit/blog.html
         backend = self.backend
@@ -286,6 +286,10 @@ class CaSuDaSolver(Solver):
         # suits the +/-1 states but would truncate the annealing scale or round
         # a probability near 1 up to 1. Everything else uses this wider dtype.
         dtype = backend.float_dtype
+        # bias_func gets the backend's own dtype, so that Torch hooks can
+        # combine m and m_filt with their own arrays, unless that dtype can't
+        # hold a fractional m_filt. (None selects the backend's dtype.)
+        hook_dtype = None if backend.asarray(0.5) == 0.5 else dtype
 
         J = self._get_J(c)
         h = backend.asarray(c.h, dtype=dtype).reshape(-1)  # Ensure h is 1D for proper broadcasting
@@ -314,7 +318,14 @@ class CaSuDaSolver(Solver):
             m_filt = backend.zeros((n_shots, n_pbits), dtype=dtype)
 
             for run in range(self.Nt):
-                h_eff = h if bias_func is None else backend.asarray(bias_func(run, m, m_filt), dtype=dtype)
+                h_eff = h if bias_func is None else backend.asarray(
+                    bias_func(
+                        run,
+                        backend.asarray(m, dtype=hook_dtype),
+                        backend.asarray(m_filt, dtype=hook_dtype),
+                    ),
+                    dtype=dtype,
+                )
                 I_scale = backend.asarray(annealing_func(self, run), dtype=dtype)
                 rnd = self.random((n_shots, n_pbits), dtype=dtype)
 
@@ -337,7 +348,10 @@ class CaSuDaSolver(Solver):
                 E[run] = self.i0 * (m[0] @ h0 + 0.5 * ((m[0] @ J) @ m[0]))
 
             if return_final:
-                return backend.to_numpy(m if n_shots > 1 else m[0])
+                # Same dtype as the all_m trajectory.
+                return backend.to_numpy(
+                    backend.asarray(m if n_shots > 1 else m[0])
+                )
 
             all_I = backend.to_numpy(all_I)
             all_m = backend.to_numpy(all_m)
