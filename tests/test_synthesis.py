@@ -897,3 +897,138 @@ def test_mapping_behaves_like_a_dict():
                     assert tracked.changes[p] == before.get(p)
                 elif p not in before:
                     assert p not in tracked.changes
+
+
+class PlaceConnection(CustomConnection):
+    """Puts each port on a bit of another one, or on its own index. The entries
+    (port, other port, bit) decide on the indices, and order on who is written
+    to the mapping first."""
+
+    def __init__(self, *entries, order=None):
+        self.entries = entries
+        self.order = range(len(entries)) if order is None else order
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        starts = dict(port_to_global)
+        for _, base, _ in self.entries:
+            if base not in starts:
+                starts[base] = port_count
+                port_count += base.width
+        for i in self.order:
+            port, base, bit = self.entries[i]
+            port.global_index = port_to_global[port] = starts[base] + bit
+        return port_count
+
+    def synthesize_connection_sparse(self, source_idx, target_idx, J_global):
+        pass
+
+    def synthesize_connection_dense(self, source_idx, target_idx, J_global):
+        pass
+
+
+@pytest.mark.parametrize("strategy", [CustomSharedConnection, psl.NoCopyConnection])
+@pytest.mark.parametrize("bits", [(0,), (1,), (None, 0), (None, 1), (0, 0), (0, 1), (1, 0), (1, 1)])
+def test_merging_buses_with_ports_on_them(bits, strategy):
+    """The ports stay on their bits, whatever is written first."""
+    n_entries = 2 + sum(bit is not None for bit in bits)
+
+    expected = [5, 10]
+    apart = []
+    for tap, bias in enumerate([16, 32]):
+        if tap < len(bits) and bits[tap] is not None:
+            expected[bits[tap]] += bias
+        else:
+            apart.append(bias)
+
+    for order in itertools.permutations(range(n_entries)):
+        def link(bus1, bus2, *taps):
+            entries = [(bus1, bus1, 0), (bus2, bus2, 0)]
+            entries += [(tap, bus, bit) for tap, bus, bit in zip(taps, (bus1, bus2), bits)
+                        if bit is not None]
+            bus1.connect(bus2, PlaceConnection(*entries, order=order))
+            bus2.connect(bus1, strategy)
+
+        assert build_buses([[1, 2], [4, 8], [16], [32]], link) == expected + apart, order
+
+
+@pytest.mark.parametrize("bits", [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_putting_placed_ports_on_merged_buses(bits):
+    expected = [5, 10]
+    expected[bits[0]] += 16
+    expected[bits[1]] += 32
+
+    for order in itertools.permutations(range(3)):
+        def link(bus1, bus2, tap1, tap2, late1, late2):
+            bus1.connect(bus2, CustomSharedConnection)
+            for bus, tap, bit, late in ((bus1, tap1, bits[0], late1),
+                                        (bus2, tap2, bits[1], late2)):
+                late.connect(tap, PlaceConnection(
+                    (bus, bus, 0), (tap, bus, bit), (late, late, 0), order=order))
+
+        h = build_buses([[1, 2], [4, 8], [16], [32], [64], [128]], link)
+        assert h == expected + [64, 128], order
+
+
+def test_lining_up_buses_that_overlap_partly():
+    """The port is the second bit of one bus and the first bit of the other,
+    so that together they need three indices."""
+
+    def link(bus1, bus2, tap1, tap2, spare):
+        bus1.connect(bus2, PlaceConnection(
+            (bus1, bus1, 0), (tap1, bus1, 1), (bus2, bus2, 0), (tap2, bus2, 0)))
+        spare.connect(tap1, CustomConnection)
+        tap2.connect(tap1, psl.NoCopyConnection)
+
+    assert build_buses([[1, 2], [4, 8], [16], [32], [64]], link) == [1, 54, 8, 64]
+
+
+def test_port_that_has_an_index_can_be_put_on_a_bus():
+    """It takes the port along that shares its index."""
+
+    def link(single, other, spare, bus):
+        single.connect(other, CustomSharedConnection)
+        spare.connect(single, PlaceConnection(
+            (spare, spare, 0), (bus, bus, 0), (single, bus, 1)))
+
+    assert build_buses([[1], [2], [4], [8, 16]], link) == [8, 19, 4]
+
+
+def test_two_bits_of_one_port_cannot_share_an_index():
+    def link(bus, other, tap1, tap2):
+        bus.connect(other, PlaceConnection(
+            (bus, bus, 0), (tap1, bus, 0), (tap2, bus, 1), (other, other, 0)))
+        tap1.connect(tap2, psl.NoCopyConnection)
+
+    with pytest.raises(ValueError, match="same port"):
+        build_buses([[1, 2], [4, 8], [16], [32]], link)
+
+
+def test_ports_on_a_bus_are_apart_once_it_moves_away():
+    def link(spare1, spare2, bus, tap1, tap2):
+        spare1.connect(spare2, PlaceConnection(
+            (bus, bus, 0), (tap1, bus, 0), (tap2, bus, 1), (spare1, spare1, 0)))
+        spare2.connect(spare1, MoveThirdConnection(bus))
+        tap1.connect(tap2, CustomSharedConnection)
+
+    h = build_buses([[1], [2], [4, 8], [16], [32]], link)
+    assert sorted(h) == [1, 2, 4, 8, 48]
+
+
+def test_one_bit_port_that_replaces_a_bus_takes_one_index():
+    class Replace(CustomConnection):
+        """Moves a bus to new indices, and puts another port where it was."""
+
+        def __init__(self, bus, single):
+            self.bus, self.single = bus, single
+
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            for port, index in (self.single, port_to_global[self.bus]), (self.bus, port_count):
+                port.global_index = port_to_global[port] = index
+            return port_count + self.bus.width
+
+    def link(first, second, bus, single):
+        first.connect(second, PlaceConnection((first, first, 0), (bus, bus, 0)))
+        second.connect(first, Replace(bus, single))
+
+    h = build_buses([[1], [2], [4, 8], [16]], link)
+    assert sorted(h) == [1, 2, 4, 8, 16]

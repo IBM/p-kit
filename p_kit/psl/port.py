@@ -40,13 +40,21 @@ class ConnectionStrategy(ABC):
         Returns:
             int: Next free global index after this call
 
-        A port that already has an index keeps it: if it ends up sharing one,
-        the other port joins it there, and otherwise a new index is ignored.
-        Other ports can be placed or moved too, by setting their
-        ``global_index`` as well as their entry in ``port_to_global``.
+        A port that already has an index stays with the ports that share it. If
+        it is given the index of another port, their indices are merged, and
+        otherwise a new index is ignored. Other ports can be placed or moved
+        too, by setting their ``global_index`` as well as their entry in
+        ``port_to_global``.
 
-        Indices are provisional: once all ports are placed, they are renumbered
-        to close the gaps left by indices that no port kept.
+        Ports of different widths may overlap, e.g. a one-bit port on some bit
+        of a wider one, and then stay aligned. As the bits of a port always have
+        consecutive indices, two wide ports that share one bit also share those
+        next to it. Synthesis raises ValueError if two bits of the same port
+        would have to share an index.
+
+        Indices are provisional: they change when others are merged, and once
+        all ports are placed, they are renumbered to close the gaps left by
+        indices that no port kept.
         """
         source_port.global_index = port_count
         port_to_global[source_port] = port_count

@@ -1,6 +1,6 @@
 from .port import *
 from .port import _add_coupling_sparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import MutableMapping
 from functools import partial
@@ -9,12 +9,26 @@ from typing import Dict, List, Tuple, Union, Any
 import numpy as np
 
 
+class _Region:
+    """Consecutive indices held by ports that overlap, and so only move together."""
+
+    __slots__ = ("start", "end", "order", "ports", "uniform", "shift")
+
+    def __init__(self, start, end, order):
+        self.start, self.end = start, end
+        self.order = order  # regions are finally numbered in this order
+        self.ports: List[Port] = []  # some may have left
+        self.uniform = True  # whether each port spans the whole region
+        self.shift = 0  # how far the ports went, once they have moved
+
+
 class _IndexMap(dict):
     """Global index of each port while indices are being assigned.
 
-    Strategies write to this map too, so every kind of write is tracked. That
-    makes it possible to merge two indices, or to find those no longer in use,
-    without going through all ports.
+    Strategies write to this map too, so every kind of write is tracked. Once a
+    strategy is done, place() and merge() settle the ports in regions. That way,
+    ports that overlap stay aligned, and there is no need to go through all
+    ports for each connection.
     """
 
     # dict's own versions of these would bypass __setitem__.
@@ -25,13 +39,11 @@ class _IndexMap(dict):
         super().__init__()
         # Every index given to a port -> width of the widest one.
         self.given: Dict[int, int] = {}
-        self.end = 0  # the first index after those
+        self.end = 0  # the next free index
         self.changes = None  # ports a strategy changes -> their index before
-        self.overlaps = False  # whether ports of different widths may overlap
-        self._inside = set()  # indices given out of order, e.g. inside a wide port
-        self._ports = defaultdict(list)  # index -> ports; some may have left
-        self._merged: Dict[int, int] = {}  # index -> the one that replaced it
-        self._lowest: Dict[int, int] = {}  # index -> lowest one merged into it
+        # Disjoint regions in increasing order, including those that were left.
+        self._regions: List[_Region] = []
+        self._starts: List[int] = []
 
     def __ior__(self, other):
         self.update(other)
@@ -43,7 +55,6 @@ class _IndexMap(dict):
             return
         self._note_change(port, old)
         self.give(port, index)
-        self._ports[index].append(port)
         super().__setitem__(port, index)
 
     def __delitem__(self, port):
@@ -69,53 +80,151 @@ class _IndexMap(dict):
 
     def give(self, port, index):
         """Record that a port was given an index, even if it doesn't keep it."""
-        width = self.given.get(index)
-        if index < self.end and width != port.width:
-            self.overlaps = True
-            if width is None:
-                self._inside.add(index)
-        self.given[index] = max(width or 0, port.width)
+        self.given[index] = max(self.given.get(index, 0), port.width)
         self.end = max(self.end, index + port.width)
 
+    def locate(self, index):
+        """The region that holds an index now, if any, and the index itself,
+        which is another one if its ports have moved."""
+        while True:
+            at = bisect_right(self._starts, index) - 1
+            if at < 0 or index >= self._regions[at].end:
+                return None, index
+            region = self._regions[at]
+            if not region.shift:
+                return region, index
+            index += region.shift
+
     def place(self, port, index):
+        """Settle a port at an index, where it may overlap other ports."""
+        region, index = self.locate(index)
         port.global_index = self[port] = index
+        end = index + port.width
+        if region is None or end > region.end or not self._holds_ports(region):
+            region = self._cover(index, end)
+        if (region.start, region.end) != (index, end):
+            region.uniform = False
+        region.ports.append(port)
 
-    def current(self, index):
-        """The index that is in use now for one that may have been merged."""
-        while index in self._merged:
-            index = self._merged[index]
-        return index
+    def _cover(self, start, end) -> _Region:
+        """Make a single region of a range and of all regions it overlaps."""
+        first = bisect_right(self._starts, start) - 1
+        if first < 0 or self._regions[first].end <= start:
+            first += 1
+        last = bisect_left(self._starts, end)
+        parts = [part for part in self._regions[first:last] if self._holds_ports(part)]
+        if parts:
+            region = max(parts, key=lambda part: len(part.ports))
+            region.ports += [port for part in parts if part is not region
+                             for port in self._ports_in(part)]
+            region.start = min([start, *(part.start for part in parts)])
+            region.end = max([end, *(part.end for part in parts)])
+            region.order = min([start, *(part.order for part in parts)])
+            region.uniform = False
+        else:
+            region = _Region(start, end, start)
+        self._regions[first:last] = [region]
+        self._starts[first:last] = [region.start]
+        return region
 
-    def lowest(self, index):
-        """The lowest of all indices merged into this one."""
-        return self._lowest.get(index, index)
+    def _holds_ports(self, region) -> bool:
+        return any(region.start <= self.get(port, -1) < region.end
+                   for port in region.ports)
+
+    def _ports_in(self, region) -> List[Port]:
+        """The ports that are still in a region."""
+        return [port for port in dict.fromkeys(region.ports)
+                if region.start <= self.get(port, -1) < region.end]
+
+    def leave(self, index):
+        """Update the region at an index that a port has left: those it leaves
+        behind may not overlap without it."""
+        region, _ = self.locate(index)
+        if region is None or region.uniform:
+            return
+        parts: List[_Region] = []
+        for port in sorted(self._ports_in(region), key=self.get):
+            start, end = self[port], self[port] + port.width
+            if not parts or start >= parts[-1].end:
+                parts.append(_Region(start, end, region.order + start - region.start))
+            part = parts[-1]
+            if (part.start, part.end) != (start, end):
+                part.uniform = False
+                part.end = max(part.end, end)
+            part.ports.append(port)
+        at = bisect_left(self._starts, region.start)
+        self._regions[at:at + 1] = parts
+        self._starts[at:at + 1] = [part.start for part in parts]
 
     def merge(self, index1, index2):
-        """Turn two indices into one, moving the ports of the smaller group.
-
-        If ports of different widths overlap, an index that is tied to others
-        stays: one inside a wider port, or a wide port with others inside. Next
-        comes the wider one, as the bits after the other may not be free.
-        """
-        index1, index2 = self.current(index1), self.current(index2)
+        """Turn two indices into one, by moving a region with all its ports."""
+        (region1, index1), (region2, index2) = map(self.locate, (index1, index2))
         if index1 == index2:
             return
-        if self.overlaps:
-            def rank(i):
-                end = i + self.given[i]
-                tied = i in self._inside or (
-                    end > i + 1 and any(i < j < end for j in self._inside))
-                return not tied, -self.given[i], self.lowest(i)
+        for region in (region1, region2):
+            if region is None or not self._holds_ports(region):
+                return
+        if region1 is region2:
+            raise ValueError(
+                "Cannot give two ports the same index: "
+                "they are connected to different bits of the same port"
+            )
+        shift = index1 - index2  # from region2 to region1
+        fits1 = region1.start <= region2.start + shift and region2.end + shift <= region1.end
+        fits2 = region2.start <= region1.start - shift and region1.end - shift <= region2.end
+        if fits1 and fits2:  # move the smaller group, or else the later one
+            fits1 = (-len(region1.ports), region1.start) < (-len(region2.ports), region2.start)
+        if fits1:
+            self._move(region2, region1, shift)
+        elif fits2:
+            self._move(region1, region2, -shift)
         else:
-            def rank(i): return -len(self._ports[i]), i
-        kept, dropped = sorted((index1, index2), key=rank)
-        self._merged[dropped] = kept
-        self._lowest[kept] = min(self.lowest(kept), self.lowest(dropped))
-        for port in self._ports.pop(dropped):
-            if self.get(port) == dropped:
-                if port.global_index == dropped:
-                    port.global_index = kept
-                self[port] = kept
+            start = min(region1.start, region2.start + shift)
+            width = max(region1.end, region2.end + shift) - start
+            region = _Region(self.end, self.end + width, region1.order)
+            self._regions.append(region)
+            self._starts.append(region.start)
+            self.given[region.start] = width
+            self.end = region.end
+            self._move(region1, region, region.start - start)
+            self._move(region2, region, region.start - start + shift)
+
+    def _move(self, region, into, shift):
+        """Move all ports of a region into another one."""
+        for port in self._ports_in(region):
+            index = self[port]
+            if port.global_index == index:
+                port.global_index += shift
+            super().__setitem__(port, index + shift)
+            into.ports.append(port)
+        into.order = min(into.order, region.order)
+        if not region.uniform or region.end - region.start != into.end - into.start:
+            into.uniform = False
+        region.shift = shift
+        region.ports = []
+
+    def renumber(self) -> int:
+        """Close the gaps left by indices that were given to a port but that none
+        has in the end. Returns the number of indices that remain."""
+        used = {self.locate(index)[0] for index in set(self.values())}
+        ranges = [(region.order, region.start, region.end) for region in used]
+
+        # A strategy may count indices that it gives to no port: keep those.
+        free = 0
+        for start in [*sorted(self.given), self.end]:
+            if free < start:
+                ranges.append((free, free, start))
+            free = max(free, start + self.given.get(start, 0))
+
+        new_starts, count = {}, 0
+        for _, start, end in sorted(ranges):
+            new_starts[start] = count
+            count += end - start
+        starts = sorted(new_starts)
+        for port, index in self.items():
+            start = starts[bisect_right(starts, index) - 1]
+            port.global_index = new_starts[start] + index - start
+        return count
 
 
 class ModuleContext:
@@ -160,7 +269,6 @@ class ModuleContext:
         placed.update(self.port_to_global)
         self.port_to_global = placed
 
-        port_count = 0
         has_hooks = False
         for port in ports:
             for other, strategy in port._connections:
@@ -169,16 +277,12 @@ class ModuleContext:
                     ConnectionStrategy.assign_global_index,
                 ):
                     has_hooks = True
-                    port_count = self._assign_with_strategy(
-                        port, other, strategy, port_count, shared
-                    )
+                    self._assign_with_strategy(port, other, strategy, shared)
             if port not in placed:
-                placed.place(port, port_count)
+                placed.place(port, placed.end)
                 self._follow_links(port, shared)
-                port_count += port.width
-        if has_hooks:
-            port_count = self._renumber(port_count, shared)
-        self.port_to_global = dict(placed)
+        port_count = self._renumber(shared) if has_hooks else placed.end
+        self.port_to_global = {port: port.global_index for port in placed}
         return port_count
 
     @staticmethod
@@ -198,11 +302,11 @@ class ModuleContext:
                 elif placed[other] != placed[member]:
                     placed.merge(placed[other], placed[member])
 
-    def _assign_with_strategy(self, port, other, strategy, port_count, shared) -> int:
+    def _assign_with_strategy(self, port, other, strategy, shared):
         """Let a strategy with its own assign_global_index place two ports.
 
         Ports placed earlier may already share their index with others, so
-        they keep it. Returns the next free index.
+        they stay with those.
         """
         placed = self.port_to_global
         ends = (port, other)
@@ -211,88 +315,67 @@ class ModuleContext:
             p.global_index = old
 
         changes = placed.changes = {}
-        new_count = strategy.assign_global_index(port, other, port_count, placed)
+        port_count = strategy.assign_global_index(port, other, placed.end, placed)
         placed.changes = None
+        placed.end = max(placed.end, port_count)
 
         def written(p, old):
             """The index the strategy gave a port, as attribute or in the map."""
             return p.global_index if p.global_index != old else placed.get(p, old)
 
-        offered = [written(p, old) for p, old in zip(ends, before)]
-        for p in ends:
+        given = [written(p, old) for p, old in zip(ends, before)]
+        to_place, to_merge = [], []
+        for p, old, new in zip(ends, before, given):
             changes.pop(p, None)
-        unlinked = []
-
-        # Any other ports go where the strategy put them.
-        for p, old in changes.items():
-            index = placed.current(written(p, old))
-            if index is not None:
-                placed.place(p, index)
-                if index != old:
-                    unlinked.append(p)
-
-        share = offered[0] == offered[1]
-        for p, old, new in zip(ends, before, offered):
             if new is not None:
                 placed.give(p, new)
-                # A port that keeps its index brings along the ports that got
-                # the same new one.
-                if old is not None and (share or new >= port_count):
-                    placed.merge(old, new)
-        for p, old, new in zip(ends, before, offered):
-            index = placed.current(new if old is None else old)
-            if index is None:
-                placed.pop(p, None)
+            if old is not None:
+                p.global_index = placed[p] = old
+                to_merge.append((p, new))
+            elif new is not None:
+                to_place.append((p, new))
             else:
-                placed.place(p, index)
-                if old is None:
-                    unlinked.append(p)
+                placed.pop(p, None)
 
-        for p in unlinked:
+        # Any other ports go where the strategy put them.
+        left = []
+        for p, old in changes.items():
+            new = written(p, old)
+            if new is None or new == old:
+                if old is not None:
+                    p.global_index = placed[p] = old
+                continue
+            to_place.append((p, new))
+            if old is not None:
+                left.append(old)
+        for index in left:
+            placed.leave(index)
+
+        for p, new in to_place:
+            placed.place(p, new)
+        # Ports that already had an index bring along those that got the same
+        # new one, if there are any.
+        for p, new in to_merge:
+            if new is not None:
+                placed.merge(placed[p], new)
+        if given[0] is not None and given[0] == given[1]:
+            placed.merge(placed[port], placed[other])
+        for p, _ in to_place:
             self._follow_links(p, shared)
-        return max(new_count, placed.end)
 
-    def _renumber(self, port_count, shared) -> int:
-        """Close the gaps left by indices that were given to a port but that none
-        has in the end. Returns the number of indices that remain."""
+    def _renumber(self, shared) -> int:
         placed = self.port_to_global
         for port in list(placed):
             # A strategy may have moved a port without updating the map.
-            index = placed.current(port.global_index)
-            if index != placed[port]:
-                placed.place(port, placed[port] if index is None else index)
-                self._follow_links(port, shared)
-
-        # Work on ranges, as a port can be very wide: [order, start, end] each.
-        # Ports that overlap are in the same range, and so stay aligned.
-        widths: Dict[int, int] = {}
-        for port, index in placed.items():
-            widths[index] = max(widths.get(index, 0), port.width)
-        ranges: List[List[int]] = []
-        for start in sorted(widths):
-            order, end = placed.lowest(start), start + widths[start]
-            if ranges and start < ranges[-1][2]:
-                ranges[-1][0] = min(ranges[-1][0], order)
-                ranges[-1][2] = max(ranges[-1][2], end)
+            old, new = placed[port], port.global_index
+            if new is None or placed.locate(new)[1] == old:
+                port.global_index = old
             else:
-                ranges.append([order, start, end])
-
-        # A strategy may count indices that it gives to no port: keep those.
-        free = 0
-        for start in [*sorted(placed.given), port_count]:
-            if free < start:
-                ranges.append([free, free, start])
-            free = max(free, start + placed.given.get(start, 0))
-
-        new_starts, count = {}, 0
-        for _, start, end in sorted(ranges):
-            new_starts[start] = count
-            count += end - start
-        starts = sorted(new_starts)
-        for port, index in list(placed.items()):
-            start = starts[bisect_right(starts, index) - 1]
-            placed.place(port, new_starts[start] + index - start)
-        return count
+                placed[port] = new
+                placed.leave(old)
+                placed.place(port, new)
+                self._follow_links(port, shared)
+        return placed.renumber()
 
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]
