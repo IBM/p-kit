@@ -304,3 +304,57 @@ def test_torch_backend_without_dtype_follows_the_default(torch_default_dtype):
         assert out.dtype == np.dtype(torch_default_dtype)
         assert np.array_equal(out, solve(cls, default, **kwargs))
     assert seen == {default}
+
+
+@pytest.mark.parametrize("path", ["sparse", "compiled", "compiled sparse"])
+@pytest.mark.parametrize("weights", [np.float16, np.float32, np.int64])
+@pytest.mark.parametrize("dtype", [None, np.float16])
+@pytest.mark.parametrize("cache_static", [False, True])
+def test_casuda_fast_paths_accept_any_weight_dtype(cache_static, dtype, weights, path):
+    """Neither Numba nor SciPy's sparse arrays support float16."""
+    if "compiled" in path:
+        pytest.importorskip("numba")
+    c = PCircuit(3)
+    c.J = np.array([[0, 1, -2], [1, 0, 1], [-2, 1, 0]], dtype=weights)
+    c.h = np.array([[1], [0], [-1]], dtype=weights)
+
+    def solve(**kwargs):
+        solver = CaSuDaSolver(
+            Nt=50, dt=0.1667, i0=0.9, seed=42, cache_static=cache_static,
+            backend=NumpyBackend(dtype=dtype, compile=kwargs.pop("compile", False)),
+            **kwargs)
+        return solver.solve(c, n_shots=20, return_final=True)
+
+    fast = solve(compile="compiled" in path, use_sparse="sparse" in path)
+    assert np.array_equal(fast, solve())
+
+
+def test_casuda_cached_weights_follow_the_torch_default():
+    torch = pytest.importorskip("torch")
+    from p_kit.backends import TorchBackend
+
+    solver = CaSuDaSolver(Nt=5, dt=0.1667, i0=0.9, seed=42, cache_J=True,
+                          backend=TorchBackend(device="cpu", dtype=None))
+    circuit = ANDGate()
+    previous = torch.get_default_dtype()
+    try:
+        for dtype in (torch.float32, torch.float64, torch.float32):
+            torch.set_default_dtype(dtype)
+            assert solver._get_J(circuit).dtype == dtype
+            assert solver._get_J(circuit) is solver._get_J(circuit)
+            solver.solve(circuit)
+    finally:
+        torch.set_default_dtype(previous)
+
+
+def test_casuda_caches_tell_new_objects_from_deleted_ones():
+    """A new object can get the id() of one that was deleted."""
+    solver = CaSuDaSolver(Nt=2, dt=0.1667, i0=0.9, cache_J=True, cache_static=True,
+                          backend=NumpyBackend(dtype=np.float32))
+    for value in range(1, 50):
+        schedule = lambda _, run, value=value: value  # noqa: E731
+        assert np.all(solver._get_static_anneal(schedule) == value)
+        circuit = PCircuit(3)
+        circuit.J = np.full((3, 3), float(value))
+        assert np.all(solver._get_J(circuit) == value)
+        del schedule, circuit

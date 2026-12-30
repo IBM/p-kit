@@ -462,3 +462,75 @@ def test_new_index_for_a_placed_port_leaves_no_gap():
     indices = [p.global_index for g in gates for p in (g.input1, g.input2, g.output)]
     assert J.shape == (6, 6)
     assert sorted(indices) == list(range(6))
+
+
+class CountingDict(dict):
+    """Counts how often all of its entries are read."""
+
+    scans = 0
+
+    def values(self):
+        self.scans += 1
+        return super().values()
+
+    def items(self):
+        self.scans += 1
+        return super().items()
+
+    def __iter__(self):
+        self.scans += 1
+        return super().__iter__()
+
+
+@pytest.mark.parametrize("layout", ["pairs", "star"])
+@pytest.mark.parametrize("strategy", [
+    CustomConnection, CustomSharedConnection, AssignUnassignedConnection,
+    AssignBothConnection, ReuseTargetConnection,
+])
+def test_custom_index_allocation_does_not_scan_every_port(strategy, layout):
+    """One scan per connection would make synthesis quadratic."""
+
+    def setup(self):
+        gates = [ANDGate() for _ in range(6)]
+        for i, gate in enumerate(gates):
+            setattr(self, f"gate{i}", gate)
+        if layout == "star":
+            ends = [(gate, gates[0]) for gate in gates[1:]]
+        else:
+            ends = zip(gates[::2], gates[1::2])
+        for source, target in ends:
+            source.input1.connect(target.output, strategy)
+
+    circuit = build(setup)
+    circuit._context.port_to_global = placed = CountingDict()
+    J, _ = circuit.synthesize(format="dense")
+    assert placed.scans == 0
+    assert set(dict.values(placed)) == set(range(len(J)))
+
+
+class SharedByThreeConnection(CustomConnection):
+    """Places a third port along with the two it connects."""
+
+    def __init__(self, third):
+        self.third = third
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        for port in (source_port, target_port, self.third):
+            port.global_index = port_to_global[port] = port_count
+        return port_count + source_port.width
+
+
+def test_custom_strategy_can_place_a_third_port():
+    """gate1.output already has an index when gate3 is given the new one."""
+
+    def setup(self):
+        self.gate1, self.gate2, self.gate3 = ANDGate(), ANDGate(), ANDGate()
+        self.gate1.output.connect(self.gate2.input1, CustomSharedConnection)
+        self.gate1.output.connect(
+            self.gate2.input2, SharedByThreeConnection(self.gate3.output))
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    gates = (circuit.gate1, circuit.gate2, circuit.gate3)
+    indices = {p.global_index for g in gates for p in (g.input1, g.input2, g.output)}
+    assert indices == set(range(len(J)))

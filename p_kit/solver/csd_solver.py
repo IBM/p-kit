@@ -97,6 +97,7 @@ class CaSuDaSolver(Solver):
         self.cache_J = cache_J
         self._J_cache = None
         self._J_cache_key = None
+        self._J_cache_source = (None, None)
         self._step = self.backend.compile(_make_step(self.backend.xp))
 
         # use_sparse/reuse_buffers/cache_static, plus use_numba below, power
@@ -127,6 +128,7 @@ class CaSuDaSolver(Solver):
 
     def clear_cache(self):
         self._J_cache = self._J_cache_key = None
+        self._J_cache_source = (None, None)
         self._static_J = self._static_Jsparse = None
         self._static_anneal = self._static_anneal_key = None
 
@@ -136,19 +138,26 @@ class CaSuDaSolver(Solver):
         if not self.cache_J:
             return self.backend.asarray(c.J, dtype=dtype)
 
-        key = (id(c), id(c.J), c.J.shape, getattr(c, '_j_version', 0))
+        # dtype can change between calls: it may follow Torch's default.
+        key = (dtype, c.J.shape, getattr(c, '_j_version', 0))
+        # Keep the objects, not their id(), which a new object can get once
+        # they are deleted.
+        circuit, J = self._J_cache_source
 
-        if self._J_cache is None or key != self._J_cache_key:
+        if circuit is not c or J is not c.J or key != self._J_cache_key:
             self._J_cache = self.backend.asarray(c.J, dtype=dtype)
             self._J_cache_key = key
+            self._J_cache_source = (c, c.J)
 
         return self._J_cache
 
     def _get_static_J(self, c):
+        # Numba and SciPy's sparse arrays don't support every weight dtype.
+        dtype = self.backend.float_dtype
         if not self.cache_static:
-            J = np.asarray(c.J)
+            J = np.asarray(c.J, dtype=dtype)
         elif self._static_J is None:
-            self._static_J = np.asarray(c.J).copy()
+            self._static_J = np.array(c.J, dtype=dtype)
             J = self._static_J
         else:
             J = self._static_J
@@ -164,7 +173,7 @@ class CaSuDaSolver(Solver):
         return self._static_Jsparse
 
     def _get_static_anneal(self, func):
-        key = (id(func), self.Nt, float(self.i0))
+        key = (func, self.Nt, float(self.i0))
         if self.cache_static and self._static_anneal is not None \
                 and key == self._static_anneal_key:
             return self._static_anneal
@@ -182,7 +191,7 @@ class CaSuDaSolver(Solver):
         overhead the generic path still has (via numba), or just storage
         (the eager sparse-only path, when bias_func rules numba out)."""
         n = c.n_pbits
-        h = np.asarray(c.h).reshape(-1)
+        h = np.asarray(c.h, dtype=self.backend.float_dtype).reshape(-1)
         J = self._get_static_J(c)
         anneal = self._get_static_anneal(annealing_func)
         threshold = float(np.arctanh(self.expected_mean))

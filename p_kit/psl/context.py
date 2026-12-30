@@ -1,6 +1,8 @@
 from .port import *
 from .port import _add_coupling_sparse
 from collections import defaultdict
+from functools import partial
+from operator import is_
 from typing import Dict, List, Tuple, Union, Any
 import numpy as np
 
@@ -12,7 +14,7 @@ class ModuleContext:
 
     def register_instance(self, instance: Any):
         # Compare identity: distinct gates may be equal, e.g. dataclasses.
-        if all(existing is not instance for existing in self.instances):
+        if not any(map(partial(is_, instance), self.instances)):
             self.instances.append(instance)
 
     def register_submodule(self, submodule: Any):
@@ -88,40 +90,54 @@ class ModuleContext:
         before = [placed.get(p) for p in ends]
         for p, index in zip(ends, before):
             p.global_index = index
+        old_count, max_placed = port_count, len(placed) + before.count(None)
         port_count = strategy.assign_global_index(port, other, port_count, placed)
         offered = [p.global_index for p in ends]
 
         after = [new if old is None else old for old, new in zip(before, offered)]
-        if (offered[0] is not None and offered[0] == offered[1]) \
-                or other in self._linked_group(port, shared):
+        if (offered[0] is not None and offered[0] == offered[1]) or (
+            # Linked ports are placed together, so both are new here.
+            before == [None, None] and other in self._linked_group(port, shared)
+        ):
             # One p-bit: use the index placed first, or else the first offered.
             known = [i for i in before if i is not None] \
                 or [i for i in offered if i is not None]
             after = [min(known)] * 2 if known else after
 
-        # Ports that shared an end's earlier index follow it to the new one.
-        for old, new in zip(before, after):
-            if old is not None and old != new:
-                for p, index in placed.items():
-                    if index == old:
-                        p.global_index = placed[p] = new
-
         for p, index in zip(ends, after):
+            p.global_index = index
             if index is None:
                 placed.pop(p, None)
-        # Only now: numbering one port's group may place the other port too.
-        for p, index in zip(ends, after):
-            if index is not None:
-                self._set_group_index(p, index, shared)
+            else:
+                placed[p] = index
 
-        # Close the gaps left by indices that no port ended up with.
-        unused = {*before, *offered} - {None, *placed.values()}
-        for gap in sorted(unused, reverse=True):
+        # Indices that neither end keeps can leave gaps. Going through all ports
+        # for every connection would be slow, so do it only if ports other than
+        # the two ends can be affected: an earlier index is given up, or the
+        # strategy placed further ports itself.
+        gaps = {*before, *offered} - {None, *after}
+        affected = {port, other}
+        if gaps and (min(gaps) < old_count or len(placed) > max_placed):
+            affected = placed
+            for old, new in zip(before, after):
+                if old in gaps:  # ports that shared this index follow the end
+                    for p, index in placed.items():
+                        if index == old:
+                            p.global_index = placed[p] = new
+            gaps -= set(placed.values())
+
+        for gap in sorted(gaps, reverse=True):
             if gap < port_count:
-                for p, index in placed.items():
-                    if index > gap:
+                for p in affected:
+                    index = placed.get(p)
+                    if index is not None and index > gap:
                         p.global_index = placed[p] = index - port.width
                 port_count -= port.width
+
+        # Last, as numbering one port's linked group may place the other port.
+        for p, old in zip(ends, before):
+            if old is None and p in placed:
+                self._set_group_index(p, placed[p], shared)
         return port_count
 
     def get_circuit_ports(self, instance) -> List[Port]:
