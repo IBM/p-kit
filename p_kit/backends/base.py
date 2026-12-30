@@ -49,6 +49,12 @@ class Backend(ABC):
         at least float32; None means the library's default."""
         return getattr(self, "dtype", None)
 
+    @property
+    def state_dtype(self):
+        """Dtype for stored +/-1 states: the backend's own, or float_dtype
+        if that can't hold -1 (unsigned integers and booleans)."""
+        return getattr(self, "dtype", None)
+
     @abstractmethod
     def asarray(self, array, dtype=None):
         """Host array/circuit data -> backend-native array."""

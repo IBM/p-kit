@@ -5,6 +5,7 @@ from p_kit.backends import NumpyBackend
 from p_kit.psl.gates import ANDGate
 from p_kit.psl.p_circuit import PCircuit
 from p_kit.solver.csd_solver import CaSuDaSolver
+from p_kit.solver.gibbs_solver import GibbsSolver
 
 def test_casuda_initial_state():
     c = PCircuit(3)
@@ -103,3 +104,82 @@ def test_casuda_half_precision_torch_keeps_backend_dtype():
     final, trajectory = solve(return_final=True), solve()
     assert final.dtype == trajectory.dtype == np.float16
     assert np.array_equal(final, trajectory[-1])
+
+
+@pytest.mark.parametrize("library", ["numpy", "torch"])
+@pytest.mark.parametrize("dtype", ["uint8", "bool"])
+@pytest.mark.parametrize("cls", [CaSuDaSolver, GibbsSolver])
+def test_dtype_without_minus_one_keeps_both_spins(cls, dtype, library):
+    """uint8 would store -1 as 255 and bool as True."""
+    if library == "torch":
+        torch = pytest.importorskip("torch")
+        from p_kit.backends import TorchBackend
+        backend = TorchBackend(device="cpu", dtype=getattr(torch, dtype))
+    else:
+        backend = NumpyBackend(dtype=np.dtype(dtype))
+
+    def solve(**kwargs):
+        solver = cls(Nt=20, dt=0.1667, i0=0.9, seed=42, backend=backend)
+        return solver.solve(PCircuit(6), n_shots=4, **kwargs)
+
+    trajectory = solve()
+    assert set(np.unique(trajectory)) == {-1, 1}
+    if cls is CaSuDaSolver:
+        assert np.array_equal(solve(return_final=True), trajectory[-1])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.bool_])
+@pytest.mark.parametrize("reuse_buffers", [False, True])
+def test_casuda_compiled_final_keeps_both_spins(dtype, reuse_buffers):
+    pytest.importorskip("numba")
+
+    def solve(dtype):
+        solver = CaSuDaSolver(
+            Nt=20, dt=0.1667, i0=0.9, seed=42, reuse_buffers=reuse_buffers,
+            backend=NumpyBackend(dtype=dtype, compile=True))
+        return solver.solve(PCircuit(6), n_shots=4, return_final=True)
+
+    final = solve(dtype)
+    assert set(np.unique(final)) == {-1, 1}
+    assert np.array_equal(final, solve(None))
+
+
+@pytest.mark.parametrize("cls", [CaSuDaSolver, GibbsSolver])
+def test_torch_backend_without_dtype(cls):
+    """dtype=None means Torch's default dtype."""
+    pytest.importorskip("torch")
+    from p_kit.backends import TorchBackend
+
+    solver = cls(Nt=20, dt=0.1667, i0=0.9, seed=42,
+                 backend=TorchBackend(device="cpu", dtype=None))
+    all_I, all_m, E = solver.solve(ANDGate())
+    assert all_I.dtype == all_m.dtype == E.dtype == np.float32
+    assert set(np.unique(all_m)).issubset({-1, 1})
+
+
+@pytest.mark.parametrize("use_sparse", [False, True])
+def test_casuda_filtered_bias_matches_in_final_only_mode(use_sparse):
+    """bias_func sees the same m_filt whether or not history is stored."""
+    def solve(**kwargs):
+        solver = CaSuDaSolver(Nt=2, dt=0.1667, i0=0.9, seed=3, tau=1,
+                              use_sparse=use_sparse)
+        return solver.solve(PCircuit(4), n_shots=8,
+                            bias_func=lambda run, m, m_filt: -100 * m_filt,
+                            **kwargs)
+
+    assert np.array_equal(solve(return_final=True), solve()[-1])
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.float16, np.float32])
+@pytest.mark.parametrize("initial_state", [None, [1, -1, 1]])
+def test_casuda_compiled_trajectory_matches_interpreted(dtype, initial_state):
+    pytest.importorskip("numba")
+
+    def solve(compile):
+        solver = CaSuDaSolver(Nt=100, dt=0.1667, i0=0.9, seed=42,
+                              backend=NumpyBackend(dtype=dtype, compile=compile))
+        return solver.solve(ANDGate(), initial_state=initial_state)
+
+    for compiled, interpreted in zip(solve(True), solve(False)):
+        assert compiled.dtype == interpreted.dtype
+        assert np.allclose(compiled, interpreted, atol=1e-5)

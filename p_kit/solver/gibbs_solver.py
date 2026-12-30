@@ -67,7 +67,7 @@ class GibbsSolver(Solver):
             # computed in O(n_pbits) instead of the O(n_pbits^2) of m @ J @ m.
             field = m @ J + h
 
-            all_m = backend.zeros((self.Nt, n_shots, n_pbits))
+            all_m = backend.zeros((self.Nt, n_shots, n_pbits), dtype=backend.state_dtype)
             all_I = backend.zeros((self.Nt, n_pbits), dtype=dtype)
             E = backend.zeros((self.Nt,), dtype=dtype)
 

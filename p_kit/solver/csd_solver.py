@@ -191,7 +191,8 @@ class CaSuDaSolver(Solver):
 
         if self.use_numba and bias_func is None:
             rnd = np.asarray(self.random((self.Nt, n_shots, n)))
-            tmp = self.backend.buffer("tmp", (n_shots, n)) \
+            tmp = self.backend.buffer(
+                "tmp", (n_shots, n), dtype=self.backend.float_dtype) \
                 if self.reuse_buffers else np.empty((n_shots, n))
 
             if self.use_sparse:
@@ -206,7 +207,8 @@ class CaSuDaSolver(Solver):
 
             return m[0] if n_shots == 1 else m
 
-        m_filt = self.backend.buffer("m_filt", (n_shots, n)) \
+        m_filt = self.backend.buffer(
+            "m_filt", (n_shots, n), dtype=self.backend.float_dtype) \
             if self.reuse_buffers else np.empty((n_shots, n))
         m_filt.fill(0)
 
@@ -276,7 +278,7 @@ class CaSuDaSolver(Solver):
         if return_final and (self.use_numba or self.use_sparse):
             return self.backend.asarray(self._solve_final_fast(
                 c, annealing_func, n_shots, bias_func, initial_state
-            ))
+            ), dtype=self.backend.state_dtype)
 
         # credit: https://www.purdue.edu/p-bit/blog.html
         backend = self.backend
@@ -299,7 +301,7 @@ class CaSuDaSolver(Solver):
         with backend.no_grad():
             # m is (n_shots, n_pbits) — works for n_shots=1 too
             if not return_final:
-                all_m = backend.zeros((self.Nt, n_shots, n_pbits))
+                all_m = backend.zeros((self.Nt, n_shots, n_pbits), dtype=backend.state_dtype)
                 all_I = backend.zeros((self.Nt, n_pbits), dtype=dtype)
                 if return_filtered:
                     all_mfilt = backend.zeros((self.Nt, n_shots, n_pbits), dtype=dtype)
@@ -307,6 +309,7 @@ class CaSuDaSolver(Solver):
 
             if initial_state is None:
                 m = xp.sign(0.5 - self.random((n_shots, n_pbits), dtype=dtype))
+                m = backend.asarray(m, dtype=dtype)
             else:
                 state = _validate_initial_state(initial_state, n_pbits)
                 if n_shots > 1:
@@ -330,11 +333,16 @@ class CaSuDaSolver(Solver):
                 rnd = self.random((n_shots, n_pbits), dtype=dtype)
 
                 m, I = self._step(m, J, h_eff, I_scale, threshold, self.dt, rnd)
+                # A step can widen m to float64, which a compiled step then
+                # refuses to multiply by J.
+                m = backend.asarray(m, dtype=dtype)
+
+                if bias_func is not None or return_filtered:
+                    m_filt = (1 - tau) * m_filt + tau * m
 
                 if return_final:
                     continue
 
-                m_filt = (1 - tau) * m_filt + tau * m
                 all_m[run] = m
                 all_I[run] = I[0]
                 if return_filtered:
@@ -350,7 +358,8 @@ class CaSuDaSolver(Solver):
             if return_final:
                 # Same dtype as the all_m trajectory.
                 return backend.to_numpy(
-                    backend.asarray(m if n_shots > 1 else m[0])
+                    backend.asarray(m if n_shots > 1 else m[0],
+                                    dtype=backend.state_dtype)
                 )
 
             all_I = backend.to_numpy(all_I)

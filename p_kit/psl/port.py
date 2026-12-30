@@ -25,11 +25,23 @@ class ConnectionStrategy(ABC):
         port_count: int,
         port_to_global: Dict["Port", int],
     ) -> int:
-        """Declare whether the two ports share a global index.
+        """Assign a global index to the source port, and optionally the target.
 
-        Synthesis calls this on copies of the ports to see whether both end up
-        with the same ``global_index``, and then numbers the real ports itself.
-        By default only the source port is assigned, so nothing is shared.
+        By default only the source port is assigned. Override this to let the
+        ports share an index, by giving both the same ``global_index``.
+
+        Args:
+            source_port (Port): Port that declares the connection
+            target_port (Port): Port it is connected to
+            port_count (int): Next free global index
+            port_to_global (Dict): Index of every port assigned so far, which
+                can include either of the two
+
+        Returns:
+            int: Next free global index after this call
+
+        A port that already has an index keeps it: if it ends up sharing one,
+        the other port joins it there, and otherwise a new index is ignored.
         """
         source_port.global_index = port_count
         port_to_global[source_port] = port_count

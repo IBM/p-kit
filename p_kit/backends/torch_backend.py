@@ -54,7 +54,14 @@ class TorchBackend(Backend):
 
     @property
     def float_dtype(self):
-        return torch.promote_types(self.dtype, torch.float32)
+        dtype = self.dtype if self.dtype is not None else torch.get_default_dtype()
+        return torch.promote_types(dtype, torch.float32)
+
+    @property
+    def state_dtype(self):
+        if self.dtype is not None and not self.dtype.is_signed:
+            return self.float_dtype
+        return self.dtype
 
     def asarray(self, array, dtype=None):
         return torch.as_tensor(

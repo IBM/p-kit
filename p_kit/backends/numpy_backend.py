@@ -42,6 +42,12 @@ class NumpyBackend(Backend):
             return None
         return np.promote_types(self.dtype, np.float32)
 
+    @property
+    def state_dtype(self):
+        if self.dtype is not None and np.dtype(self.dtype).kind in "ub":
+            return self.float_dtype
+        return self.dtype
+
     def asarray(self, array, dtype=None):
         return np.asarray(array, dtype=dtype if dtype is not None else self.dtype)
 
@@ -52,6 +58,8 @@ class NumpyBackend(Backend):
         return np.random.default_rng(seed)
 
     def random(self, generator, shape, dtype=None):
+        # Always float64, whatever the dtype: a seed then gives the same draws
+        # for every dtype, and none of them rounds up to 1.
         return generator.random(shape)
 
     def permutation(self, generator, n):

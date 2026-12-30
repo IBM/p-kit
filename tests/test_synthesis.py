@@ -335,3 +335,71 @@ def test_unpickling_ports_from_before_connections_was_a_list():
     assert J.shape == (3, 3)
     assert restored1.right.global_index == restored2.left.global_index
     assert restored2.right._connections == []
+
+
+class ReuseTargetConnection(CustomConnection):
+    """Joins the target if it already has an index."""
+
+    def __init__(self):
+        self.seen = []
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        self.seen.append((port_count, len(port_to_global)))
+        if target_port not in port_to_global:
+            return super().assign_global_index(
+                source_port, target_port, port_count, port_to_global
+            )
+        source_port.global_index = target_port.global_index
+        port_to_global[source_port] = target_port.global_index
+        return port_count
+
+
+def test_custom_strategy_sees_the_allocation_state():
+    strategy = ReuseTargetConnection()
+
+    def setup(self):
+        self.gate1 = ANDGate()
+        self.gate2 = ANDGate()
+        self.gate2.input1.connect(self.gate1.output, strategy)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert strategy.seen == [(3, 3)]
+    assert J.shape == (5, 5)
+    assert circuit.gate2.input1.global_index == circuit.gate1.output.global_index
+
+
+def test_custom_strategy_merges_ports_that_both_have_an_index():
+    """gate3.input1 is placed with gate1, then turns out to share gate2's."""
+
+    def setup(self):
+        self.gate1 = ANDGate()
+        self.gate2 = ANDGate()
+        self.gate3 = ANDGate()
+        self.gate1.output.connect(self.gate3.input1, psl.NoCopyConnection)
+        self.gate3.input1.connect(self.gate2.output, CustomSharedConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    gates = (circuit.gate1, circuit.gate2, circuit.gate3)
+    indices = {p.global_index for g in gates for p in (g.input1, g.input2, g.output)}
+    assert J.shape == (7, 7)
+    assert indices == set(range(7))
+    assert (circuit.gate1.output.global_index == circuit.gate2.output.global_index
+            == circuit.gate3.input1.global_index)
+    assert_formats_agree(circuit)
+
+
+def test_custom_strategy_next_to_no_copy_leaves_no_gap():
+    """The same two ports, linked by a different strategy from each end."""
+
+    def setup(self):
+        self.gate1 = ANDGate()
+        self.gate2 = ANDGate()
+        self.gate1.output.connect(self.gate2.input1, CustomConnection)
+        self.gate2.input1.connect(self.gate1.output, psl.NoCopyConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert J.shape == (5, 5)
+    assert circuit.gate1.output.global_index == circuit.gate2.input1.global_index == 2

@@ -1,7 +1,6 @@
 from .port import *
 from .port import _add_coupling_sparse
 from collections import defaultdict
-from copy import copy
 from typing import Dict, List, Tuple, Union, Any
 import numpy as np
 
@@ -31,44 +30,91 @@ class ModuleContext:
     def assign_global_indices(self) -> int:
         """Assigns global indices to all ports in registered instances.
 
-        Ports linked by a strategy that shares indices (NoCopyConnection, or
-        a custom one), directly or through other ports and in either
-        direction, form one group with a single global index.
+        Ports linked by NoCopyConnection, directly or through other ports and
+        in either direction, form one group that shares a single global index.
+        Strategies with their own assign_global_index can share indices too.
         """
         ports = [p for inst in self.instances for p in self.get_circuit_ports(inst)]
 
         shared = defaultdict(list)
         for port in ports:
             for other, strategy in port._connections:
-                if self._shares_index(port, other, strategy):
+                if self._index_hook(strategy) is NoCopyConnection.assign_global_index:
                     shared[port].append(other)
                     shared[other].append(port)
 
         port_count = 0
         for port in ports:
-            if port in self.port_to_global:
-                continue
-            group = [port]
-            while group:
-                member = group.pop()
-                if member in self.port_to_global:
-                    continue
-                member.global_index = port_count
-                self.port_to_global[member] = port_count
-                group.extend(shared[member])
-            port_count += port.width
+            for other, strategy in port._connections:
+                if self._index_hook(strategy) not in (
+                    NoCopyConnection.assign_global_index,
+                    ConnectionStrategy.assign_global_index,
+                ):
+                    port_count = self._assign_with_strategy(
+                        port, other, strategy, port_count, shared
+                    )
+            if port not in self.port_to_global:
+                self._set_group_index(port, port_count, shared)
+                port_count += port.width
         return port_count
 
     @staticmethod
-    def _shares_index(port, other, strategy) -> bool:
-        """Try the strategy on copies to see if it gives both ports one index."""
-        source, target = copy(port), copy(other)
-        source.global_index = target.global_index = None
-        strategy.assign_global_index(source, target, 0, {})
-        return (
-            source.global_index is not None
-            and source.global_index == target.global_index
-        )
+    def _index_hook(strategy):
+        return type(strategy).assign_global_index
+
+    def _set_group_index(self, port, index, shared):
+        """Give an index to a port and all ports NoCopyConnection links to it."""
+        group, seen = [port], set()
+        while group:
+            member = group.pop()
+            if member in seen:
+                continue
+            seen.add(member)
+            member.global_index = index
+            self.port_to_global[member] = index
+            group.extend(shared[member])
+
+    def _assign_with_strategy(self, port, other, strategy, port_count, shared) -> int:
+        """Let a strategy with its own assign_global_index place two ports.
+
+        Ports placed earlier may already share their index with others, so
+        they keep it. Returns the next free index.
+        """
+        placed = self.port_to_global
+        before = {p: placed.get(p) for p in (port, other)}
+        for p, index in before.items():
+            p.global_index = index
+        new_count = strategy.assign_global_index(port, other, port_count, placed)
+        after = {p: p.global_index for p in before}
+
+        known = sorted({index for index in before.values() if index is not None})
+        if known and after[port] is not None and after[port] == after[other]:
+            after = dict.fromkeys(after, known[0])  # join the port placed first
+            new_count = port_count
+        else:
+            for p, index in before.items():
+                if index is not None:
+                    after[p] = index
+            if after == before:
+                new_count = port_count
+
+        for p, index in after.items():
+            if index is None:
+                placed.pop(p, None)
+        # Only now: numbering one port's group may place the other port too.
+        for p, index in after.items():
+            if index is not None:
+                self._set_group_index(p, index, shared)
+
+        if len(known) == 2 and after[port] == after[other]:
+            # Both had an index: merge the second into the first, close the gap.
+            for p, index in placed.items():
+                if index == known[1]:
+                    p.global_index = placed[p] = known[0]
+                elif index > known[1]:
+                    p.global_index = placed[p] = index - port.width
+            new_count -= port.width
+        return new_count
 
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]
