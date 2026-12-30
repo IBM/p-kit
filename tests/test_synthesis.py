@@ -3,6 +3,7 @@
 import copy
 import itertools
 import pickle
+import tracemalloc
 from dataclasses import dataclass
 
 import numpy as np
@@ -610,3 +611,128 @@ def test_no_copy_link_to_a_third_port_keeps_its_index():
         d.connect(c, psl.NoCopyConnection)
 
     assert build_bits(4, link) == (1, [0, 0, 0, 0])
+
+
+class ShareIfConnection(CustomConnection):
+    """Shares an index only if two other ports already do."""
+
+    def __init__(self, port1, port2):
+        self.others = port1, port2
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        port1, port2 = self.others
+        same = port_to_global[port1] == port_to_global[port2]
+        assert same == (port1.global_index == port2.global_index)
+        strategy = CustomSharedConnection if same else AssignBothConnection
+        return strategy().assign_global_index(
+            source_port, target_port, port_count, port_to_global)
+
+
+@pytest.mark.parametrize("n_others", [1, 3])
+def test_custom_strategy_sees_merged_indices(n_others):
+    """a and b get separate indices, then c joins both. That also changes the
+    index of a port that is no end of any of these connections."""
+
+    def link(a, b, c, d, e, *others):
+        a.connect(b, AssignBothConnection)
+        for other in others:  # with 3 of them, b's group is the larger one
+            b.connect(other, CustomSharedConnection)
+        c.connect(a, CustomSharedConnection)
+        c.connect(b, CustomSharedConnection)
+        d.connect(e, ShareIfConnection(a, others[-1]))
+
+    assert build_bits(5 + n_others, link) == (2, [0, 0, 0, 1, 1] + [0] * n_others)
+
+
+def test_custom_strategy_sees_no_copy_links_of_a_moved_port():
+    def link(a, b, c, d, e, f):
+        a.connect(b, psl.NoCopyConnection)
+        c.connect(d, MoveThirdConnection(b))
+        e.connect(f, ShareIfConnection(a, b))
+
+    assert build_bits(6, link) == (4, [0, 0, 1, 2, 3, 3])
+
+
+def write_item(mapping, port, index):
+    mapping[port] = index
+
+
+def write_ior(mapping, port, index):
+    mapping |= {port: index}
+
+
+def write_setdefault(mapping, port, index):
+    mapping.pop(port, None)
+    mapping.setdefault(port, index)
+
+
+def write_after_delete(mapping, port, index):
+    if port in mapping:
+        del mapping[port]
+    mapping.update([(port, index)])
+
+
+@pytest.mark.parametrize("write", [
+    write_item,
+    lambda mapping, port, index: mapping.update({port: index}),
+    write_ior,
+    write_setdefault,
+    write_after_delete,
+])
+@pytest.mark.parametrize("set_attribute", [True, False])
+def test_every_way_to_write_the_mapping_is_tracked(set_attribute, write):
+    class MoveThird(MoveThirdConnection):
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            write(port_to_global, self.third, port_count)
+            if set_attribute:
+                self.third.global_index = port_count
+            return port_count + source.width
+
+    def link(a, b, c):
+        a.connect(b, MoveThird(c))
+        b.connect(a, MoveThird(c))
+
+    size, indices = build_bits(3, link)
+    assert size == 3
+    assert sorted(indices) == [0, 1, 2]
+
+
+def test_custom_strategy_that_does_not_count_an_ignored_index():
+    """a keeps its index, so the strategy reports that none was used."""
+
+    class Uncounted(CustomConnection):
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            source.global_index = port_to_global[source] = port_count
+            return port_count
+
+    def link(a, b, c):
+        a.connect(b, CustomConnection)
+        a.connect(c, Uncounted)
+
+    assert build_bits(3, link) == (3, [0, 1, 2])
+
+
+@pytest.mark.parametrize("strategy", [
+    None, psl.NoCopyConnection, CustomSharedConnection, AssignBothConnection])
+def test_wide_ports_do_not_take_memory_per_bit(strategy):
+    width = 250_000
+
+    @psl.module
+    class Wide:
+        port1 = psl.Port("port1", width=width)
+        port2 = psl.Port("port2", width=width)
+
+        def __init__(self):
+            if strategy is not None:
+                self.port1.connect(self.port2, strategy)
+
+    ctx = Wide()._context
+    tracemalloc.start()
+    try:
+        size = ctx.assign_global_indices()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    shares = strategy in (psl.NoCopyConnection, CustomSharedConnection)
+    assert size == (width if shares else 2 * width)
+    assert peak < 100_000
