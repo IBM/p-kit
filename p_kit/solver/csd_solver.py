@@ -127,13 +127,15 @@ class CaSuDaSolver(Solver):
         self._static_anneal = self._static_anneal_key = None
 
     def _get_J(self, c):
+        dtype = self.backend.float_dtype
+
         if not self.cache_J:
-            return self.backend.asarray(c.J)
+            return self.backend.asarray(c.J, dtype=dtype)
 
         key = (id(c), id(c.J), c.J.shape, getattr(c, '_j_version', 0))
 
         if self._J_cache is None or key != self._J_cache_key:
-            self._J_cache = self.backend.asarray(c.J)
+            self._J_cache = self.backend.asarray(c.J, dtype=dtype)
             self._J_cache_key = key
 
         return self._J_cache
@@ -280,9 +282,13 @@ class CaSuDaSolver(Solver):
         backend = self.backend
         xp = backend.xp
         n_pbits = c.n_pbits
+        # The backend's dtype may be an integer or half-precision type, which
+        # suits the +/-1 states but would truncate the annealing scale or round
+        # a probability near 1 up to 1. Everything else uses this wider dtype.
+        dtype = backend.float_dtype
 
         J = self._get_J(c)
-        h = backend.asarray(c.h).reshape(-1)  # Ensure h is 1D for proper broadcasting
+        h = backend.asarray(c.h, dtype=dtype).reshape(-1)  # Ensure h is 1D for proper broadcasting
         threshold = float(np.arctanh(self.expected_mean))
         tau = self.tau
 
@@ -290,26 +296,27 @@ class CaSuDaSolver(Solver):
             # m is (n_shots, n_pbits) — works for n_shots=1 too
             if not return_final:
                 all_m = backend.zeros((self.Nt, n_shots, n_pbits))
-                all_I = backend.zeros((self.Nt, n_pbits))
-                all_mfilt = backend.zeros((self.Nt, n_shots, n_pbits))
-                E = backend.zeros((self.Nt,))
+                all_I = backend.zeros((self.Nt, n_pbits), dtype=dtype)
+                if return_filtered:
+                    all_mfilt = backend.zeros((self.Nt, n_shots, n_pbits), dtype=dtype)
+                E = backend.zeros((self.Nt,), dtype=dtype)
 
             if initial_state is None:
-                m = xp.sign(0.5 - self.random((n_shots, n_pbits)))
+                m = xp.sign(0.5 - self.random((n_shots, n_pbits), dtype=dtype))
             else:
                 state = _validate_initial_state(initial_state, n_pbits)
                 if n_shots > 1:
                     state = np.tile(state, (n_shots, 1))
-                m = backend.asarray(state)
+                m = backend.asarray(state, dtype=dtype)
 
             # Filtered companion state (leaky integrator). Holds step (run-1) when
             # bias_func is evaluated, giving the hook temporal memory of the past.
-            m_filt = backend.zeros((n_shots, n_pbits))
+            m_filt = backend.zeros((n_shots, n_pbits), dtype=dtype)
 
             for run in range(self.Nt):
-                h_eff = h if bias_func is None else backend.asarray(bias_func(run, m, m_filt))
-                I_scale = backend.asarray(annealing_func(self, run))
-                rnd = self.random((n_shots, n_pbits))
+                h_eff = h if bias_func is None else backend.asarray(bias_func(run, m, m_filt), dtype=dtype)
+                I_scale = backend.asarray(annealing_func(self, run), dtype=dtype)
+                rnd = self.random((n_shots, n_pbits), dtype=dtype)
 
                 m, I = self._step(m, J, h_eff, I_scale, threshold, self.dt, rnd)
 
@@ -319,7 +326,8 @@ class CaSuDaSolver(Solver):
                 m_filt = (1 - tau) * m_filt + tau * m
                 all_m[run] = m
                 all_I[run] = I[0]
-                all_mfilt[run] = m_filt
+                if return_filtered:
+                    all_mfilt[run] = m_filt
                 # Energy of shot 0 in the landscape actually sampled this step. Use
                 # the shot-0 slice of h_eff so E stays consistent with all_I when a
                 # bias_func is active (otherwise E would describe the static-h
@@ -333,7 +341,8 @@ class CaSuDaSolver(Solver):
 
             all_I = backend.to_numpy(all_I)
             all_m = backend.to_numpy(all_m)
-            all_mfilt = backend.to_numpy(all_mfilt)
+            if return_filtered:
+                all_mfilt = backend.to_numpy(all_mfilt)
             E = backend.to_numpy(E)
 
         if n_shots == 1:
