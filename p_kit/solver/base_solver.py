@@ -17,6 +17,11 @@ class Solver:
         self.tau = tau
         self._generator = self.backend.make_generator(self.seed)
 
+    def reseed(self, seed):
+        """Restart the random stream from ``seed``."""
+        self.seed = seed
+        self._generator = self.backend.make_generator(seed)
+
     def random(self, shape):
         return self.backend.random(self._generator, shape)
 
