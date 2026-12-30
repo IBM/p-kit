@@ -292,10 +292,12 @@ class CaSuDaSolver(Solver):
         # suits the +/-1 states but would truncate the annealing scale or round
         # a probability near 1 up to 1. Everything else uses this wider dtype.
         dtype = backend.float_dtype
-        # bias_func gets the backend's own dtype, so that Torch hooks can
+        # bias_func gets the dtype of the stored states, so that Torch hooks can
         # combine m and m_filt with their own arrays, unless that dtype can't
-        # hold a fractional m_filt. (None selects the backend's dtype.)
-        hook_dtype = None if backend.asarray(0.5) == 0.5 else dtype
+        # hold a fractional m_filt.
+        hook_dtype = backend.state_dtype
+        if backend.asarray(0.5, dtype=hook_dtype) != 0.5:
+            hook_dtype = dtype
 
         J = self._get_J(c)
         h = backend.asarray(c.h, dtype=dtype).reshape(-1)  # Ensure h is 1D for proper broadcasting

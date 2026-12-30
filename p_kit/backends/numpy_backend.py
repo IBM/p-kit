@@ -39,7 +39,7 @@ class NumpyBackend(Backend):
     @property
     def float_dtype(self):
         if self.dtype is None:
-            return None
+            return np.dtype(np.float64)
         return np.promote_types(self.dtype, np.float32)
 
     @property

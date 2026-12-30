@@ -244,3 +244,63 @@ def test_casuda_unsigned_initial_state(return_final, path):
     out = solve(np.uint8)
     assert set(np.unique(out)) == {-1, 1}
     assert np.array_equal(out, solve(float))
+
+
+@pytest.mark.parametrize("weights", [np.float32, np.float64, np.int64])
+@pytest.mark.parametrize("state", [None, np.float32, np.int64])
+@pytest.mark.parametrize("return_final", [False, True])
+@pytest.mark.parametrize("Nt", [1, 50])
+def test_casuda_compiled_accepts_any_input_dtype(Nt, return_final, state, weights):
+    """Without a backend dtype, the inputs don't have to share one."""
+    pytest.importorskip("numba")
+    c = PCircuit(3)
+    c.J = np.array([[0, 1, -2], [1, 0, 1], [-2, 1, 0]], dtype=weights)
+    c.h = np.array([[1], [0], [-1]], dtype=weights)
+    initial_state = None if state is None else np.array([1, -1, 1], dtype=state)
+
+    def solve(compile):
+        solver = CaSuDaSolver(Nt=Nt, dt=0.1667, i0=0.9, seed=42,
+                              backend=NumpyBackend(compile=compile))
+        out = solver.solve(c, initial_state=initial_state,
+                           return_final=return_final)
+        return [out] if return_final else out
+
+    for compiled, interpreted in zip(solve(True), solve(False)):
+        assert compiled.dtype == interpreted.dtype == np.float64
+        assert np.allclose(compiled, interpreted)
+
+
+@pytest.fixture(params=["float16", "float32", "float64"])
+def torch_default_dtype(request):
+    torch = pytest.importorskip("torch")
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(getattr(torch, request.param))
+    yield request.param
+    torch.set_default_dtype(previous)
+
+
+def test_torch_backend_without_dtype_follows_the_default(torch_default_dtype):
+    import torch
+    from p_kit.backends import TorchBackend
+
+    seen = set()
+
+    def bias(run, m, m_filt):
+        seen.update((m.dtype, m_filt.dtype))
+        return (m + m_filt) @ torch.eye(3)
+
+    def solve(cls, dtype, **kwargs):
+        solver = cls(Nt=20, dt=0.1667, i0=0.9, seed=42,
+                     backend=TorchBackend(device="cpu", dtype=dtype))
+        return solver.solve(ANDGate(), n_shots=4, **kwargs)
+
+    default = torch.get_default_dtype()
+    for cls, kwargs in ((CaSuDaSolver, {}),
+                        (CaSuDaSolver, {"return_final": True}),
+                        (CaSuDaSolver, {"bias_func": bias}),
+                        (CaSuDaSolver, {"bias_func": bias, "return_final": True}),
+                        (GibbsSolver, {})):
+        out = solve(cls, None, **kwargs)
+        assert out.dtype == np.dtype(torch_default_dtype)
+        assert np.array_equal(out, solve(cls, default, **kwargs))
+    assert seen == {default}

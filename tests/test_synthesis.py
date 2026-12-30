@@ -403,3 +403,62 @@ def test_custom_strategy_next_to_no_copy_leaves_no_gap():
     J, _ = circuit.synthesize(format="dense")
     assert J.shape == (5, 5)
     assert circuit.gate1.output.global_index == circuit.gate2.input1.global_index == 2
+
+
+class AssignUnassignedConnection(CustomConnection):
+    """Gives each end that has no index one of its own."""
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        for port in (source_port, target_port):
+            if port not in port_to_global:
+                port.global_index = port_to_global[port] = port_count
+                port_count += port.width
+        return port_count
+
+
+class AssignBothConnection(CustomConnection):
+    """Gives both ends a new index, even if they have one already."""
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        for port in (source_port, target_port):
+            port.global_index = port_to_global[port] = port_count
+            port_count += port.width
+        return port_count
+
+
+@pytest.mark.parametrize("width", [1, 2])
+@pytest.mark.parametrize("strategy", [AssignUnassignedConnection, AssignBothConnection])
+def test_custom_indices_for_ports_that_no_copy_links(strategy, width):
+    """The strategy hands out two indices, but the ports are one p-bit."""
+
+    @psl.pcircuit(n_pbits=width)
+    class Bit:
+        port = psl.Port("port", width=width)
+
+    def setup(self):
+        self.bit1, self.bit2, self.bit3 = Bit(), Bit(), Bit()
+        self.bit1.port.connect(self.bit2.port, strategy)
+        self.bit2.port.connect(self.bit1.port, psl.NoCopyConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert J.shape == (2 * width, 2 * width)
+    assert circuit.bit1.port.global_index == circuit.bit2.port.global_index == 0
+    assert circuit.bit3.port.global_index == width
+
+
+def test_new_index_for_a_placed_port_leaves_no_gap():
+    """gate1.output is placed by its first connection and stays there."""
+
+    def setup(self):
+        self.gate1 = ANDGate()
+        self.gate2 = ANDGate()
+        self.gate1.output.connect(self.gate2.input1, AssignBothConnection)
+        self.gate1.output.connect(self.gate2.input2, AssignBothConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    gates = (circuit.gate1, circuit.gate2)
+    indices = [p.global_index for g in gates for p in (g.input1, g.input2, g.output)]
+    assert J.shape == (6, 6)
+    assert sorted(indices) == list(range(6))

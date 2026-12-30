@@ -46,7 +46,8 @@ class Backend(ABC):
     def float_dtype(self):
         """Dtype for fractional quantities such as probabilities. Backends
         whose dtype may be an integer or half-precision type widen it here to
-        at least float32; None means the library's default."""
+        at least float32, and resolve an unspecified dtype to the library's
+        default, so that all operands of a calculation share one dtype."""
         return getattr(self, "dtype", None)
 
     @property

@@ -62,17 +62,20 @@ class ModuleContext:
     def _index_hook(strategy):
         return type(strategy).assign_global_index
 
-    def _set_group_index(self, port, index, shared):
-        """Give an index to a port and all ports NoCopyConnection links to it."""
+    @staticmethod
+    def _linked_group(port, shared):
+        """The port and all ports NoCopyConnection links to it."""
         group, seen = [port], set()
         while group:
             member = group.pop()
-            if member in seen:
-                continue
-            seen.add(member)
-            member.global_index = index
-            self.port_to_global[member] = index
-            group.extend(shared[member])
+            if member not in seen:
+                seen.add(member)
+                group.extend(shared[member])
+        return seen
+
+    def _set_group_index(self, port, index, shared):
+        for member in self._linked_group(port, shared):
+            member.global_index = self.port_to_global[member] = index
 
     def _assign_with_strategy(self, port, other, strategy, port_count, shared) -> int:
         """Let a strategy with its own assign_global_index place two ports.
@@ -81,40 +84,45 @@ class ModuleContext:
         they keep it. Returns the next free index.
         """
         placed = self.port_to_global
-        before = {p: placed.get(p) for p in (port, other)}
-        for p, index in before.items():
+        ends = (port, other)
+        before = [placed.get(p) for p in ends]
+        for p, index in zip(ends, before):
             p.global_index = index
-        new_count = strategy.assign_global_index(port, other, port_count, placed)
-        after = {p: p.global_index for p in before}
+        port_count = strategy.assign_global_index(port, other, port_count, placed)
+        offered = [p.global_index for p in ends]
 
-        known = sorted({index for index in before.values() if index is not None})
-        if known and after[port] is not None and after[port] == after[other]:
-            after = dict.fromkeys(after, known[0])  # join the port placed first
-            new_count = port_count
-        else:
-            for p, index in before.items():
-                if index is not None:
-                    after[p] = index
-            if after == before:
-                new_count = port_count
+        after = [new if old is None else old for old, new in zip(before, offered)]
+        if (offered[0] is not None and offered[0] == offered[1]) \
+                or other in self._linked_group(port, shared):
+            # One p-bit: use the index placed first, or else the first offered.
+            known = [i for i in before if i is not None] \
+                or [i for i in offered if i is not None]
+            after = [min(known)] * 2 if known else after
 
-        for p, index in after.items():
+        # Ports that shared an end's earlier index follow it to the new one.
+        for old, new in zip(before, after):
+            if old is not None and old != new:
+                for p, index in placed.items():
+                    if index == old:
+                        p.global_index = placed[p] = new
+
+        for p, index in zip(ends, after):
             if index is None:
                 placed.pop(p, None)
         # Only now: numbering one port's group may place the other port too.
-        for p, index in after.items():
+        for p, index in zip(ends, after):
             if index is not None:
                 self._set_group_index(p, index, shared)
 
-        if len(known) == 2 and after[port] == after[other]:
-            # Both had an index: merge the second into the first, close the gap.
-            for p, index in placed.items():
-                if index == known[1]:
-                    p.global_index = placed[p] = known[0]
-                elif index > known[1]:
-                    p.global_index = placed[p] = index - port.width
-            new_count -= port.width
-        return new_count
+        # Close the gaps left by indices that no port ended up with.
+        unused = {*before, *offered} - {None, *placed.values()}
+        for gap in sorted(unused, reverse=True):
+            if gap < port_count:
+                for p, index in placed.items():
+                    if index > gap:
+                        p.global_index = placed[p] = index - port.width
+                port_count -= port.width
+        return port_count
 
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]
