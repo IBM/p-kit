@@ -25,6 +25,13 @@ class Solver:
     def random(self, shape, dtype=None):
         return self.backend.random(self._generator, shape, dtype=dtype)
 
+    def random_spins(self, shape, dtype=None):
+        """Draw +/-1 states with equal probability. A comparison rather than
+        a sign(), which would give 0 for a draw of exactly 0.5."""
+        xp = self.backend.xp
+        up = self.random(shape, dtype=dtype) < 0.5
+        return self.backend.asarray(xp.where(up, 1.0, -1.0), dtype=dtype)
+
     def solve(self, c, annealing_func=None, n_shots=1):
         raise NotImplementedError()
 

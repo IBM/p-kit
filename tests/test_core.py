@@ -170,7 +170,7 @@ def test_casuda_filtered_bias_matches_in_final_only_mode(use_sparse):
     assert np.array_equal(solve(return_final=True), solve()[-1])
 
 
-@pytest.mark.parametrize("dtype", [np.int8, np.float16, np.float32])
+@pytest.mark.parametrize("dtype", [None, np.int8, np.float16, np.float32])
 @pytest.mark.parametrize("initial_state", [None, [1, -1, 1]])
 def test_casuda_compiled_trajectory_matches_interpreted(dtype, initial_state):
     pytest.importorskip("numba")
@@ -183,3 +183,64 @@ def test_casuda_compiled_trajectory_matches_interpreted(dtype, initial_state):
     for compiled, interpreted in zip(solve(True), solve(False)):
         assert compiled.dtype == interpreted.dtype
         assert np.allclose(compiled, interpreted, atol=1e-5)
+
+
+def _backend_for(name):
+    if name == "torch":
+        pytest.importorskip("torch")
+        from p_kit.backends import TorchBackend
+        return TorchBackend(device="cpu")
+    if name == "compiled":
+        pytest.importorskip("numba")
+    return NumpyBackend(compile=name == "compiled")
+
+
+@pytest.mark.parametrize("path", ["numpy", "sparse", "compiled", "torch"])
+@pytest.mark.parametrize("return_final", [False, True])
+@pytest.mark.parametrize("tie", ["start", "step"])
+def test_casuda_draw_on_the_threshold_keeps_a_spin(tie, return_final, path):
+    """A draw equal to the threshold must not leave a spin stuck at 0."""
+    backend = _backend_for(path)
+    # dt=0 makes the probability of keeping a spin exactly 1.
+    value, initial_state = (0.5, None) if tie == "start" else (1.0, [1, -1, 1])
+    solver = CaSuDaSolver(Nt=3, dt=0.0, i0=0.9, backend=backend,
+                          use_sparse=path == "sparse")
+    solver.random = lambda shape, dtype=None: backend.asarray(
+        np.full(shape, value), dtype=dtype)
+
+    out = solver.solve(PCircuit(3), n_shots=2, initial_state=initial_state,
+                       return_final=return_final)
+    assert np.all(np.abs(out) == 1)
+    if tie == "step":
+        assert np.all(out == [1, -1, 1])
+
+
+@pytest.mark.parametrize("path", ["numpy", "torch"])
+def test_gibbs_starts_from_spins(path):
+    """The first recorded current comes from +/-1 states, even if every
+    starting draw is exactly 0.5."""
+    backend = _backend_for(path)
+    c = PCircuit(2)
+    c.J = np.array([[0.0, 1.0], [1.0, 0.0]])
+    solver = GibbsSolver(Nt=1, dt=0.1, i0=1.0, backend=backend)
+    solver.random = lambda shape, dtype=None: backend.asarray(
+        np.full(shape, 0.5), dtype=dtype)
+
+    all_I, _, _ = solver.solve(c)
+    assert np.all(np.abs(all_I[0]) == 1)
+
+
+@pytest.mark.parametrize("path", ["numpy", "sparse", "compiled", "torch"])
+@pytest.mark.parametrize("return_final", [False, True])
+def test_casuda_unsigned_initial_state(return_final, path):
+    """An all-up state may come as uint8; its spins can still flip down."""
+    def solve(dtype):
+        solver = CaSuDaSolver(Nt=20, dt=0.1667, i0=0.9, seed=42,
+                              backend=_backend_for(path),
+                              use_sparse=path == "sparse")
+        return solver.solve(PCircuit(6), n_shots=4, return_final=return_final,
+                            initial_state=np.ones(6, dtype=dtype))
+
+    out = solve(np.uint8)
+    assert set(np.unique(out)) == {-1, 1}
+    assert np.array_equal(out, solve(float))

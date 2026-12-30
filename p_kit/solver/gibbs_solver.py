@@ -58,7 +58,7 @@ class GibbsSolver(Solver):
             h = backend.asarray(c.h, dtype=dtype).reshape(-1)  # Ensure h is 1D for proper broadcasting
 
             # m is (n_shots, n_pbits) — works for n_shots=1 too
-            m = xp.sign(0.5 - self.random((n_shots, n_pbits), dtype=dtype))
+            m = self.random_spins((n_shots, n_pbits), dtype=dtype)
 
             # Unscaled local field per shot, kept in sync with m via a cheap
             # incremental update on each single-p-bit flip (see below) rather

@@ -21,7 +21,9 @@ def _validate_initial_state(initial_state, n_pbits):
     if not np.all((state == -1) | (state == 1)):
         raise ValueError("initial_state must contain only -1 or +1")
 
-    return state
+    # Floats, whatever the caller passed: unsigned integers can't be negated
+    # and a compiled step can't multiply integers by J.
+    return state.astype(float)
 
 
 def _make_step(xp):
@@ -40,7 +42,9 @@ def _make_step(xp):
         field = m @ J
         I = I_scale * (field + h_eff)
         s = xp.exp(-dt * xp.exp(-m * (I + threshold)))
-        m = m * xp.sign(s - rnd)
+        # Not m * sign(s - rnd): a draw equal to s would set the spin to 0,
+        # and it could never leave that state.
+        m = xp.where(s >= rnd, m, -m)
         return m, I
     return _csd_step
 
@@ -184,7 +188,7 @@ class CaSuDaSolver(Solver):
         threshold = float(np.arctanh(self.expected_mean))
 
         if initial_state is None:
-            m = np.sign(0.5 - self.random((n_shots, n)))
+            m = self.random_spins((n_shots, n), dtype=self.backend.float_dtype)
         else:
             state = _validate_initial_state(initial_state, n)
             m = np.tile(state, (n_shots, 1))
@@ -220,7 +224,7 @@ class CaSuDaSolver(Solver):
             field = J.dot(m.T).T if self.use_sparse else m @ J
             I = anneal[run] * (field + h_eff)
             s = np.exp(-self.dt * np.exp(-m * (I + threshold)))
-            m = m * np.sign(s - self.random((n_shots, n)))
+            m = np.where(s >= self.random((n_shots, n)), m, -m)
             m_filt = (1 - self.tau) * m_filt + self.tau * m
 
         return m[0] if n_shots == 1 else m
@@ -308,8 +312,7 @@ class CaSuDaSolver(Solver):
                 E = backend.zeros((self.Nt,), dtype=dtype)
 
             if initial_state is None:
-                m = xp.sign(0.5 - self.random((n_shots, n_pbits), dtype=dtype))
-                m = backend.asarray(m, dtype=dtype)
+                m = self.random_spins((n_shots, n_pbits), dtype=dtype)
             else:
                 state = _validate_initial_state(initial_state, n_pbits)
                 if n_shots > 1:
@@ -333,9 +336,6 @@ class CaSuDaSolver(Solver):
                 rnd = self.random((n_shots, n_pbits), dtype=dtype)
 
                 m, I = self._step(m, J, h_eff, I_scale, threshold, self.dt, rnd)
-                # A step can widen m to float64, which a compiled step then
-                # refuses to multiply by J.
-                m = backend.asarray(m, dtype=dtype)
 
                 if bias_func is not None or return_filtered:
                     m_filt = (1 - tau) * m_filt + tau * m
