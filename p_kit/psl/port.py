@@ -6,21 +6,13 @@ from enum import Enum
 from abc import ABC, abstractmethod
 
 
+def _add_coupling_sparse(J_global, i, j, weight):
+    row = J_global.setdefault(i, {})
+    row[j] = row.get(j, 0.0) + float(weight)
+
+
 class ConnectionStrategy(ABC):
     """Base strategy for port connections in quantum circuits."""
-
-    @abstractmethod
-    def assign_global_index(
-        self,
-        source_port: "Port",
-        target_port: "Port",
-        port_count: int,
-        port_to_global: Dict["Port", int],
-    ) -> int:
-        # Each port gets unique index; allocate width consecutive slots
-        source_port.global_index = port_count
-        port_to_global[source_port] = port_count
-        return port_count + source_port.width
 
     @abstractmethod
     def synthesize_connection_sparse(
@@ -53,13 +45,6 @@ class ConnectionStrategy(ABC):
 class NoCopyConnection(ConnectionStrategy):
     """Direct connection between ports with shared global index."""
 
-    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
-        source_port.global_index = port_count
-        target_port.global_index = port_count
-        port_to_global[source_port] = port_count
-        port_to_global[target_port] = port_count
-        return port_count + source_port.width
-
     def synthesize_connection_sparse(
         self, source_idx: int, target_idx: int, J_global: Dict[int, Dict[int, float]]
     ) -> None:
@@ -79,22 +64,17 @@ class NoCopyConnection(ConnectionStrategy):
 class VanillaCopyConnection(ConnectionStrategy):
     """Standard copy connection with weight 1.0."""
 
-    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
-        return super().assign_global_index(
-            source_port, target_port, port_count, port_to_global
-        )
-
     def synthesize_connection_sparse(
         self, source_idx: int, target_idx: int, J_global: Dict[int, Dict[int, float]]
     ) -> None:
-        J_global[source_idx][target_idx] = 1.0
-        J_global[target_idx][source_idx] = 1.0
+        _add_coupling_sparse(J_global, source_idx, target_idx, 1.0)
+        _add_coupling_sparse(J_global, target_idx, source_idx, 1.0)
 
     def synthesize_connection_dense(
         self, source_idx: int, target_idx: int, J_global: np.ndarray
     ) -> None:
-        J_global[source_idx, target_idx] = 1.0
-        J_global[target_idx, source_idx] = 1.0
+        J_global[source_idx, target_idx] += 1.0
+        J_global[target_idx, source_idx] += 1.0
 
     def synthesize_connection(self, source_idx, target_idx, J_global, format="sparse"):
         return super().synthesize_connection(source_idx, target_idx, J_global, format)
@@ -106,22 +86,17 @@ class WeightedCopyConnection(ConnectionStrategy):
     def __init__(self, weight: float):
         self.weight = weight
 
-    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
-        return super().assign_global_index(
-            source_port, target_port, port_count, port_to_global
-        )
-
     def synthesize_connection_sparse(
         self, source_idx: int, target_idx: int, J_global: Dict[int, Dict[int, float]]
     ) -> None:
-        J_global[source_idx][target_idx] = self.weight
-        J_global[target_idx][source_idx] = self.weight
+        _add_coupling_sparse(J_global, source_idx, target_idx, self.weight)
+        _add_coupling_sparse(J_global, target_idx, source_idx, self.weight)
 
     def synthesize_connection_dense(
         self, source_idx: int, target_idx: int, J_global: np.ndarray
     ) -> None:
-        J_global[source_idx, target_idx] = self.weight
-        J_global[target_idx, source_idx] = self.weight
+        J_global[source_idx, target_idx] += self.weight
+        J_global[target_idx, source_idx] += self.weight
 
     def synthesize_connection(self, source_idx, target_idx, J_global, format="sparse"):
         return super().synthesize_connection(source_idx, target_idx, J_global, format)
@@ -140,7 +115,7 @@ class Port:
         circuit (Any): Reference to the parent circuit
         index (int): Local index within the parent circuit
         global_index (int): Global index in the synthesized system
-        _connections (Dict): Connection information to other ports
+        _connections (List): (port, strategy) pairs, one per connected port
 
     Example:
         >>> port1 = Port("input1")
@@ -153,7 +128,9 @@ class Port:
     index: int = None
     global_index: int = None
     width: int = 1
-    _connections: Dict = field(default_factory=dict)
+    # Not a dict keyed by port: copying or unpickling a cycle of connections would
+    # hash a port before its attributes are restored.
+    _connections: List = field(default_factory=list)
 
     @property
     def global_indices(self) -> List[int]:
@@ -189,6 +166,9 @@ class Port:
         """
         Establishes a connection between this port and another port.
 
+        A port can be connected to several others. Connecting it again to the
+        same port replaces the earlier connection.
+
         Args:
             other_port (Port): Target port to connect to
             strategy: Connection strategy defining the connection behavior
@@ -203,8 +183,10 @@ class Port:
             )
 
         if isinstance(strategy, type):
-            self._connection_strategy = strategy()
-        else:
-            self._connection_strategy = strategy
+            strategy = strategy()
 
+        self._connections = [
+            (port, s) for port, s in self._connections if port != other_port
+        ] + [(other_port, strategy)]
+        self._connection_strategy = strategy
         self._connected_port = other_port

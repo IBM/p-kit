@@ -63,12 +63,15 @@ class FullAdder:
             [0, -1, -1, 1, 2],
             [-1, 0, -1, 1, 2],
             [-1, -1, 0, 1, 2],
-            [-1, -1, 1, 0, -2],
+            [1, 1, 1, 0, -2],
             [2, 2, 2, -2, 0],
         ]
     )
 
-    h = np.array([[-1], [-1], [-1], [1], [2]])
+    # No bias, unlike ANDGate and ORGate: every valid row satisfies
+    # input1 + input2 + carryin == sumout + 2 * carryout exactly, and J alone
+    # favours that. A bias like theirs makes off-by-one results equally likely.
+    h = np.zeros((5, 1))
 
 
 @pcircuit(n_pbits=4)
