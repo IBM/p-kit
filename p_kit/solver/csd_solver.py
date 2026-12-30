@@ -125,12 +125,14 @@ class CaSuDaSolver(Solver):
         self._static_Jsparse = None
         self._static_anneal = None
         self._static_anneal_key = None
+        self._static_anneal_func = None
 
     def clear_cache(self):
         self._J_cache = self._J_cache_key = None
         self._J_cache_source = (None, None)
         self._static_J = self._static_Jsparse = None
         self._static_anneal = self._static_anneal_key = None
+        self._static_anneal_func = None
 
     def _get_J(self, c):
         dtype = self.backend.float_dtype
@@ -173,8 +175,9 @@ class CaSuDaSolver(Solver):
         return self._static_Jsparse
 
     def _get_static_anneal(self, func):
-        key = (func, self.Nt, float(self.i0))
-        if self.cache_static and self._static_anneal is not None \
+        key = (self.Nt, float(self.i0))
+        # Not part of the key: comparing functions with == may run user code.
+        if self.cache_static and self._static_anneal_func is func \
                 and key == self._static_anneal_key:
             return self._static_anneal
 
@@ -182,6 +185,7 @@ class CaSuDaSolver(Solver):
         if self.cache_static:
             self._static_anneal = a
             self._static_anneal_key = key
+            self._static_anneal_func = func
         return a
 
     def _solve_final_fast(self, c, annealing_func, n_shots, bias_func,

@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import numpy as np
 import pytest
 
@@ -358,3 +360,23 @@ def test_casuda_caches_tell_new_objects_from_deleted_ones():
         circuit.J = np.full((3, 3), float(value))
         assert np.all(solver._get_J(circuit) == value)
         del schedule, circuit
+
+
+@pytest.mark.parametrize("path", ["sparse", "compiled"])
+def test_casuda_cached_schedule_does_not_need_equality(path):
+    """Comparing two of these schedules raises: their arrays have no truth value."""
+    @dataclass
+    class Schedule:
+        scale: np.ndarray
+
+        def __call__(self, solver, run):
+            return self.scale[run]
+
+    solver = CaSuDaSolver(Nt=5, dt=0.1667, i0=0.9, seed=42, cache_static=True,
+                          backend=_backend_for(path), use_sparse=path == "sparse")
+    for value in (0.1, 0.9):
+        schedule = Schedule(np.full(5, value))
+        solver.solve(ANDGate(), annealing_func=schedule, return_final=True)
+        cached = solver._get_static_anneal(schedule)
+        assert np.all(cached == value)
+        assert solver._get_static_anneal(schedule) is cached

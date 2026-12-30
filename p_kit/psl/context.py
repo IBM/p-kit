@@ -1,10 +1,23 @@
 from .port import *
 from .port import _add_coupling_sparse
+from bisect import bisect_left
 from collections import defaultdict
 from functools import partial
 from operator import is_
 from typing import Dict, List, Tuple, Union, Any
 import numpy as np
+
+
+class _IndexMap(dict):
+    """Global index of each port, remembering every index a port was given."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.given: Dict[int, int] = {}  # index -> width
+
+    def __setitem__(self, port, index):
+        self.given.setdefault(index, port.width)
+        super().__setitem__(port, index)
 
 
 class ModuleContext:
@@ -45,6 +58,13 @@ class ModuleContext:
                     shared[port].append(other)
                     shared[other].append(port)
 
+        # Merged indices point to the one that replaces them. Merging ports and
+        # closing gaps is left to the end: doing it for each connection would be
+        # slow, and would pull indices from under ports that a strategy placed
+        # besides its two ends.
+        merged: Dict[int, int] = {}
+        self.port_to_global = _IndexMap(self.port_to_global)
+
         port_count = 0
         for port in ports:
             for other, strategy in port._connections:
@@ -53,33 +73,48 @@ class ModuleContext:
                     ConnectionStrategy.assign_global_index,
                 ):
                     port_count = self._assign_with_strategy(
-                        port, other, strategy, port_count, shared
+                        port, other, strategy, port_count, shared, merged
                     )
             if port not in self.port_to_global:
-                self._set_group_index(port, port_count, shared)
+                self._place(port, port_count, shared)
                 port_count += port.width
+        port_count = self._renumber(port_count, shared, merged)
+        self.port_to_global = dict(self.port_to_global)
         return port_count
 
     @staticmethod
     def _index_hook(strategy):
         return type(strategy).assign_global_index
 
-    @staticmethod
-    def _linked_group(port, shared):
-        """The port and all ports NoCopyConnection links to it."""
-        group, seen = [port], set()
+    def _place(self, port, index, shared):
+        """Give an index to a port, and to all ports NoCopyConnection links to
+        it that have none yet."""
+        port.global_index = self.port_to_global[port] = index
+        group = list(shared[port])
         while group:
             member = group.pop()
-            if member not in seen:
-                seen.add(member)
+            if member not in self.port_to_global:
+                member.global_index = self.port_to_global[member] = index
                 group.extend(shared[member])
-        return seen
 
-    def _set_group_index(self, port, index, shared):
-        for member in self._linked_group(port, shared):
-            member.global_index = self.port_to_global[member] = index
+    @staticmethod
+    def _current(index, merged):
+        """Follow merges to the index that is in use now."""
+        while index in merged:
+            if merged[index] in merged:  # shorten the path for the next lookup
+                merged[index] = merged[merged[index]]
+            index = merged[index]
+        return index
 
-    def _assign_with_strategy(self, port, other, strategy, port_count, shared) -> int:
+    def _merge(self, index1, index2, merged):
+        """Turn two indices into one, the lower of them."""
+        low, high = sorted(self._current(i, merged) for i in (index1, index2))
+        if low != high:
+            merged[high] = low
+
+    def _assign_with_strategy(
+        self, port, other, strategy, port_count, shared, merged
+    ) -> int:
         """Let a strategy with its own assign_global_index place two ports.
 
         Ports placed earlier may already share their index with others, so
@@ -87,58 +122,56 @@ class ModuleContext:
         """
         placed = self.port_to_global
         ends = (port, other)
-        before = [placed.get(p) for p in ends]
+        before = [self._current(placed.get(p), merged) for p in ends]
         for p, index in zip(ends, before):
             p.global_index = index
-        old_count, max_placed = port_count, len(placed) + before.count(None)
-        port_count = strategy.assign_global_index(port, other, port_count, placed)
-        offered = [p.global_index for p in ends]
-
-        after = [new if old is None else old for old, new in zip(before, offered)]
-        if (offered[0] is not None and offered[0] == offered[1]) or (
-            # Linked ports are placed together, so both are new here.
-            before == [None, None] and other in self._linked_group(port, shared)
-        ):
-            # One p-bit: use the index placed first, or else the first offered.
-            known = [i for i in before if i is not None] \
-                or [i for i in offered if i is not None]
-            after = [min(known)] * 2 if known else after
-
-        for p, index in zip(ends, after):
-            p.global_index = index
-            if index is None:
-                placed.pop(p, None)
-            else:
+            if index is not None:
                 placed[p] = index
+        new_count = strategy.assign_global_index(port, other, port_count, placed)
+        offered = [p.global_index for p in ends]
+        share = offered[0] == offered[1]
 
-        # Indices that neither end keeps can leave gaps. Going through all ports
-        # for every connection would be slow, so do it only if ports other than
-        # the two ends can be affected: an earlier index is given up, or the
-        # strategy placed further ports itself.
-        gaps = {*before, *offered} - {None, *after}
-        affected = {port, other}
-        if gaps and (min(gaps) < old_count or len(placed) > max_placed):
-            affected = placed
-            for old, new in zip(before, after):
-                if old in gaps:  # ports that shared this index follow the end
-                    for p, index in placed.items():
-                        if index == old:
-                            p.global_index = placed[p] = new
-            gaps -= set(placed.values())
+        for p, old, new in zip(ends, before, offered):
+            if new is not None:
+                placed.given.setdefault(new, p.width)
+                # A port that keeps its index brings along the ports that got
+                # the same new one.
+                if old is not None and (share or new >= port_count):
+                    self._merge(old, new, merged)
+            if old is None:
+                placed.pop(p, None)
+        for p, old, new in zip(ends, before, offered):
+            if old is not None:
+                p.global_index = placed[p] = self._current(old, merged)
+            elif new is not None:
+                self._place(p, self._current(new, merged), shared)
+        return new_count
 
-        for gap in sorted(gaps, reverse=True):
-            if gap < port_count:
-                for p in affected:
-                    index = placed.get(p)
-                    if index is not None and index > gap:
-                        p.global_index = placed[p] = index - port.width
-                port_count -= port.width
+    def _renumber(self, port_count, shared, merged) -> int:
+        """Apply the merges, and close the gaps left by indices that were given
+        to a port but that none has in the end. Returns the number of p-bits."""
+        placed = self.port_to_global
+        for port, index in placed.items():
+            # Strategies may place other ports too: like synthesis, go by the
+            # port's own attribute.
+            if port.global_index is None:
+                port.global_index = index
+            placed.given.setdefault(port.global_index, port.width)
+        for port, others in shared.items():
+            for other in others:
+                self._merge(port.global_index, other.global_index, merged)
 
-        # Last, as numbering one port's linked group may place the other port.
-        for p, old in zip(ends, before):
-            if old is None and p in placed:
-                self._set_group_index(p, placed[p], shared)
-        return port_count
+        for port in placed:
+            port.global_index = self._current(port.global_index, merged)
+        used = {bit for port in placed for bit in port.global_indices}
+        gaps = sorted(
+            {i + bit for i, width in placed.given.items() for bit in range(width)
+             if i + bit < port_count} - used
+        )
+        for port in placed:
+            port.global_index -= bisect_left(gaps, port.global_index)
+            placed[port] = port.global_index
+        return port_count - len(gaps)
 
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]

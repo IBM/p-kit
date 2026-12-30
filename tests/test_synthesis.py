@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from p_kit import psl
+from p_kit.psl import context
 from p_kit.psl.gates import ANDGate, FullAdder, ORGate
 
 GATES = {gate: (gate.J.copy(), gate.h.copy()) for gate in (ANDGate, FullAdder, ORGate)}
@@ -464,48 +465,56 @@ def test_new_index_for_a_placed_port_leaves_no_gap():
     assert sorted(indices) == list(range(6))
 
 
-class CountingDict(dict):
+class CountingMap(context._IndexMap):
     """Counts how often all of its entries are read."""
 
     scans = 0
 
     def values(self):
-        self.scans += 1
+        CountingMap.scans += 1
         return super().values()
 
     def items(self):
-        self.scans += 1
+        CountingMap.scans += 1
         return super().items()
 
     def __iter__(self):
-        self.scans += 1
+        CountingMap.scans += 1
         return super().__iter__()
 
 
-@pytest.mark.parametrize("layout", ["pairs", "star"])
+@pytest.mark.parametrize("layout", ["pairs", "star", "merges"])
 @pytest.mark.parametrize("strategy", [
     CustomConnection, CustomSharedConnection, AssignUnassignedConnection,
     AssignBothConnection, ReuseTargetConnection,
 ])
-def test_custom_index_allocation_does_not_scan_every_port(strategy, layout):
+def test_custom_index_allocation_does_not_scan_every_port(monkeypatch, strategy, layout):
     """One scan per connection would make synthesis quadratic."""
 
-    def setup(self):
-        gates = [ANDGate() for _ in range(6)]
-        for i, gate in enumerate(gates):
-            setattr(self, f"gate{i}", gate)
-        if layout == "star":
-            ends = [(gate, gates[0]) for gate in gates[1:]]
-        else:
-            ends = zip(gates[::2], gates[1::2])
-        for source, target in ends:
-            source.input1.connect(target.output, strategy)
+    monkeypatch.setattr(context, "_IndexMap", CountingMap)
 
-    circuit = build(setup)
-    circuit._context.port_to_global = placed = CountingDict()
-    J, _ = circuit.synthesize(format="dense")
-    assert placed.scans == 0
-    assert set(dict.values(placed)) == set(range(len(J)))
+    def scans(n):
+        def setup(self):
+            gates = [ANDGate() for _ in range(n)]
+            for i, gate in enumerate(gates):
+                setattr(self, f"gate{i}", gate)
+            if layout == "pairs":
+                ends = zip(gates[::2], gates[1::2])
+            else:
+                ends = [(gate, gates[0]) for gate in gates[1:]]
+            for source, target in ends:
+                if layout == "merges":  # both ends have an index by then
+                    source.input1.connect(source.input2, CustomConnection)
+                    source.input2.connect(target.output, strategy)
+                source.input1.connect(target.output, strategy)
+
+        circuit = build(setup)
+        CountingMap.scans = 0
+        J, _ = circuit.synthesize(format="dense")
+        assert set(circuit._context.port_to_global.values()) == set(range(len(J)))
+        return CountingMap.scans
+
+    assert scans(4) == scans(12) > 0
 
 
 class SharedByThreeConnection(CustomConnection):
@@ -534,3 +543,70 @@ def test_custom_strategy_can_place_a_third_port():
     gates = (circuit.gate1, circuit.gate2, circuit.gate3)
     indices = {p.global_index for g in gates for p in (g.input1, g.input2, g.output)}
     assert indices == set(range(len(J)))
+
+
+@psl.pcircuit(n_pbits=1)
+class Bit:
+    port = psl.Port("port")
+
+
+def build_bits(n, link):
+    def setup(self):
+        self.bits = [Bit() for _ in range(n)]
+        for i, bit in enumerate(self.bits):
+            setattr(self, f"bit{i}", bit)
+        link(*(bit.port for bit in self.bits))
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert_formats_agree(circuit)
+    return len(J), [bit.port.global_index for bit in circuit.bits]
+
+
+def test_custom_strategy_can_move_a_placed_third_port():
+    """b has an index of its own when it is made to share one with a and c."""
+
+    def link(a, b, c):
+        a.connect(b, AssignBothConnection)
+        a.connect(c, SharedByThreeConnection(b))
+
+    assert build_bits(3, link) == (1, [0, 0, 0])
+
+
+class MoveThirdConnection(CustomConnection):
+    """Moves a third port to a new index and leaves the two ends alone."""
+
+    def __init__(self, third):
+        self.third = third
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        self.third.global_index = port_to_global[self.third] = port_count
+        return port_count + source_port.width
+
+
+def test_moving_a_third_port_keeps_its_no_copy_links():
+    def link(a, b, c, d):
+        a.connect(b, psl.NoCopyConnection)
+        c.connect(d, MoveThirdConnection(b))
+
+    assert build_bits(4, link) == (3, [0, 0, 1, 2])
+
+
+def test_moving_a_third_port_twice_leaves_no_gap():
+    def link(a, b, c):
+        a.connect(b, MoveThirdConnection(c))
+        b.connect(a, MoveThirdConnection(c))
+
+    size, indices = build_bits(3, link)
+    assert size == 3
+    assert sorted(indices) == [0, 1, 2]
+
+
+def test_no_copy_link_to_a_third_port_keeps_its_index():
+    """c gets its index with a and b, before its link to d is followed."""
+
+    def link(a, b, c, d):
+        a.connect(b, SharedByThreeConnection(c))
+        d.connect(c, psl.NoCopyConnection)
+
+    assert build_bits(4, link) == (1, [0, 0, 0, 0])
