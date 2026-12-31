@@ -1,9 +1,28 @@
+import threading
 import numpy as np
+from contextlib import contextmanager
 from typing import Type, Union, TypeVar, Callable, Dict, List, Set, Tuple, Any
 from dataclasses import dataclass, field
 from collections import defaultdict
 from enum import Enum
 from abc import ABC, abstractmethod
+
+
+class _IndexWrites(threading.local):
+    report = None  # called with a port and the global_index it is about to get
+
+
+_index_writes = _IndexWrites()
+
+
+@contextmanager
+def _reporting_index_writes(report):
+    """Have each global_index that is set in this thread reported."""
+    previous, _index_writes.report = _index_writes.report, report
+    try:
+        yield
+    finally:
+        _index_writes.report = previous
 
 
 def _add_coupling_sparse(J_global, i, j, weight):
@@ -43,7 +62,7 @@ class ConnectionStrategy(ABC):
         A port that already has an index stays with the ports that share it. If
         it is given the index of another port, their indices are merged, and
         otherwise a new index is ignored. Other ports can be placed or moved
-        too, by setting their ``global_index`` as well as their entry in
+        too, by setting their ``global_index`` or their entry in
         ``port_to_global``. They then share each index on which they overlap
         another port.
 
@@ -191,6 +210,11 @@ class Port:
     # Not a dict keyed by port: copying or unpickling a cycle of connections would
     # hash a port before its attributes are restored.
     _connections: List = field(default_factory=list)
+
+    def __setattr__(self, name, value):
+        if name == "global_index" and _index_writes.report is not None:
+            _index_writes.report(self, value)
+        super().__setattr__(name, value)
 
     def __setstate__(self, state):
         """Restore a copied or pickled port.

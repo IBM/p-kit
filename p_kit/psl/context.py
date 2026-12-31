@@ -1,5 +1,5 @@
 from .port import *
-from .port import _add_coupling_sparse
+from .port import _add_coupling_sparse, _reporting_index_writes
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import MutableMapping
@@ -37,10 +37,10 @@ class _Region:
 class _IndexMap(dict):
     """Global index of each port while indices are being assigned.
 
-    Strategies write to this map too, so every kind of write is tracked. Once a
-    strategy is done, lift(), place() and merge() settle the ports in regions.
-    That way, ports that overlap stay aligned, and there is no need to go
-    through all ports for each connection.
+    Strategies write to this map and to the ports, so every kind of write is
+    tracked. Once a strategy is done, lift(), place() and merge() settle the
+    ports in regions. That way, ports that overlap stay aligned, and there is no
+    need to go through all ports for each connection.
     """
 
     # dict's own versions of these would bypass __setitem__.
@@ -62,10 +62,9 @@ class _IndexMap(dict):
         return self
 
     def __setitem__(self, port, index):
-        old = self.get(port)
-        if index == old:
+        if index == self.get(port):
             return
-        self._note_change(port, old)
+        self._note_change(port)
         self.give(port, index)
         super().__setitem__(port, index)
 
@@ -74,21 +73,27 @@ class _IndexMap(dict):
 
     def pop(self, port, *default):
         if port in self:
-            self._note_change(port, self[port])
+            self._note_change(port)
         return super().pop(port, *default)
 
     def popitem(self):
-        port, index = super().popitem()
-        self._note_change(port, index)
-        return port, index
+        if self:
+            self._note_change(next(reversed(self)))
+        return super().popitem()
 
     def clear(self):
         while self:
             self.popitem()
 
-    def _note_change(self, port, old):
+    def _note_change(self, port):
         if self.changes is not None:
-            self.changes.setdefault(port, old)
+            self.changes.setdefault(port, self.get(port))
+
+    def note_attribute(self, port, index):
+        """Track that a strategy sets the global_index of a port."""
+        self._note_change(port)
+        if index is not None:
+            self.give(port, index)
 
     def give(self, port, index):
         """Record that a port was given an index, even if it doesn't keep it."""
@@ -221,10 +226,9 @@ class _IndexMap(dict):
     def _move(self, region, into, shift):
         """Move all ports of a region into another one."""
         for port in region.ports:
-            index = self[port]
-            if port.global_index == index:
-                port.global_index += shift
-            super().__setitem__(port, index + shift)
+            index = self[port] + shift
+            port.global_index = index
+            super().__setitem__(port, index)
         into.absorb(region, shift)
         region.shift = shift
         region.ports = {}
@@ -268,18 +272,22 @@ class ModuleContext:
 
     def reset_indices(self):
         """Reset all global indices before synthesis."""
+        for port in self.port_to_global:  # some may be in no registered instance
+            port.global_index = None
         for instance in self.instances:
             for port in self.get_circuit_ports(instance):
                 port.global_index = None
         self.port_to_global.clear()
 
+    @_reporting_index_writes(None)  # in case a strategy synthesizes a module
     def assign_global_indices(self) -> int:
-        """Assigns global indices to all ports in registered instances.
+        """Assigns global indices to all ports in registered instances, afresh.
 
         Ports linked by NoCopyConnection, directly or through other ports and
         in either direction, form one group that shares a single global index.
         Strategies with their own assign_global_index can share indices too.
         """
+        self.reset_indices()
         ports = [p for inst in self.instances for p in self.get_circuit_ports(inst)]
 
         shared = defaultdict(list)
@@ -289,10 +297,7 @@ class ModuleContext:
                     shared[port].append(other)
                     shared[other].append(port)
 
-        placed = _IndexMap()
-        for port, index in self.port_to_global.items():
-            placed.place(port, index)
-        self.port_to_global = placed
+        placed = self.port_to_global = _IndexMap()
 
         has_hooks = False
         for port in ports:
@@ -306,7 +311,7 @@ class ModuleContext:
             if port not in placed:
                 placed.place(port, placed.end)
                 self._follow_links(port, shared)
-        port_count = self._renumber(shared) if has_hooks else placed.end
+        port_count = placed.renumber() if has_hooks else placed.end
         self.port_to_global = {port: port.global_index for port in placed}
         return port_count
 
@@ -340,7 +345,8 @@ class ModuleContext:
             p.global_index = old
 
         changes = placed.changes = {}
-        port_count = strategy.assign_global_index(port, other, placed.end, placed)
+        with _reporting_index_writes(placed.note_attribute):
+            port_count = strategy.assign_global_index(port, other, placed.end, placed)
         placed.changes = None
         placed.end = max(placed.end, port_count)
 
@@ -353,7 +359,6 @@ class ModuleContext:
         for p, old, new in zip(ends, before, given):
             changes.pop(p, None)
             if new is not None:
-                placed.give(p, new)
                 new = placed.trace(new)
             if old is not None:
                 p.global_index = placed[p] = old
@@ -391,24 +396,6 @@ class ModuleContext:
         for p in moves:
             self._follow_links(p, shared)
 
-    def _renumber(self, shared) -> int:
-        placed = self.port_to_global
-        # A strategy may have moved a port without updating the map.
-        moves = {}
-        for port, old in placed.items():
-            new = port.global_index
-            if new not in (None, old):
-                new = placed.trace(new)
-            port.global_index = old
-            if new not in (None, old):
-                moves[port] = new
-        placed.lift(moves)
-        for port, new in moves.items():
-            placed.place(port, new)
-        for port in moves:
-            self._follow_links(port, shared)
-        return placed.renumber()
-
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]
 
@@ -430,7 +417,6 @@ class ModuleContext:
             If format=='dense':
                 Tuple[np.ndarray, np.ndarray]: Global J coupling matrix and h bias vector
         """
-        self.reset_indices()
         total_ports = self.assign_global_indices()
 
         J_global = {} if format == "sparse" else np.zeros((total_ports, total_ports))

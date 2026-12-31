@@ -1118,18 +1118,86 @@ def test_new_index_on_its_own_bits_is_ignored():
     assert build_buses([[1, 2], [4, 8]], link) == [1, 2, 4, 8]
 
 
-@pytest.mark.parametrize("strategy", [CustomSharedConnection, psl.NoCopyConnection])
-def test_assigning_indices_again_changes_nothing(strategy):
-    def setup(self):
-        self.bits = [Bit() for _ in range(4)]
-        for i, bit in enumerate(self.bits):
-            setattr(self, f"bit{i}", bit)
-        self.bits[0].port.connect(self.bits[2].port, strategy)
+def link_shifted(bus1, bus2, tap, end1, end2):
+    """The second bus starts on the first one, and is then shifted by one."""
+    bus1.connect(bus2, SetIndexConnection(
+        [(bus1, 0), (bus2, 0), (tap, 1), (end1, 2), (end2, 3)]))
+    end1.connect(end2, SetIndexConnection([(bus2, 1)]))
 
-    ctx = build(setup)._context
-    first = ctx.assign_global_indices(), dict(ctx.port_to_global)
-    assert first[0] == 3
-    assert (ctx.assign_global_indices(), ctx.port_to_global) == first
+
+@pytest.mark.parametrize("link, starts", [
+    (lambda *ports: ports[3].connect(ports[4], CustomSharedConnection), [0, 2, 4, 5, 5]),
+    (lambda *ports: ports[3].connect(ports[4], psl.NoCopyConnection), [0, 2, 4, 5, 5]),
+    (link_shifted, [0, 1, 1, 2, 3]),
+])
+def test_assigning_indices_again_changes_nothing(link, starts):
+    """Strategies start from scratch, and not from the previous result."""
+    ctx = context.ModuleContext()
+    ports = [make_bus([1] * width).port for width in (2, 2, 1, 1, 1)]
+    for port in ports:
+        ctx.register_instance(port.circuit)
+    link(*ports)
+
+    for _ in range(3):
+        assert ctx.assign_global_indices() == max(starts) + 1
+        assert [port.global_index for port in ports] == starts
+        assert ctx.port_to_global == dict(zip(ports, starts))
+
+
+@BY_MAPPING_OR_ATTRIBUTE
+@pytest.mark.parametrize("read, expected", [
+    (None, [1, 2, 12, 16]),
+    (lambda port, port_to_global: port.global_index, [1, 2, 28]),
+    (lambda port, port_to_global: port_to_global[port], [1, 2, 28]),
+])
+def test_next_strategy_sees_where_a_port_was_moved(read, expected, how):
+    """It is connected to the moved port, and does nothing or joins it."""
+
+    class Join(CustomConnection):
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            if read is not None:
+                target.global_index = port_to_global[target] = read(source, port_to_global)
+            return port_count
+
+    def link(end1, end2, bit, moved, last):
+        ports = (end1, end2, bit, moved, last)
+        end1.connect(end2, SetIndexConnection([(port, i) for i, port in enumerate(ports)]))
+        end2.connect(end1, SetIndexConnection([(moved, 2)], **how))
+        moved.connect(last, Join)
+
+    assert build_buses([[1], [2], [4], [8], [16]], link) == expected
+
+
+@BY_MAPPING_OR_ATTRIBUTE
+def test_third_port_can_get_its_first_index_either_way(how):
+    def link(end1, end2, other, third):
+        end1.connect(end2, SetIndexConnection([(end1, 0), (end2, 1), (third, 1)], **how))
+
+    assert build_buses([[1], [2], [4], [8]], link) == [1, 10, 4]
+
+
+@BY_MAPPING_OR_ATTRIBUTE
+def test_index_from_before_a_merge_leaves_no_gap(how):
+    """The bus is put where bit2 was, and so joins it at its new index."""
+
+    def link(bit1, bit2, spare, bus):
+        bit1.connect(bit2, SetIndexConnection([(bit1, 0), (bit2, 1)]))
+        bit2.connect(bit1, CustomSharedConnection)
+        bit2.connect(spare, SetIndexConnection([(bus, 1)], **how))
+
+    assert build_buses([[1], [2], [16], [4, 8]], link) == [7, 8, 16]
+
+
+def test_strategy_can_synthesize_another_module():
+    """The ports of that module don't end up in this one."""
+    other = build(lambda self: setattr(self, "bit", Bit()))
+
+    class SynthesizeOther(CustomSharedConnection):
+        def assign_global_index(self, *args):
+            other.synthesize()
+            return super().assign_global_index(*args)
+
+    assert build_bits(2, lambda a, b: a.connect(b, SynthesizeOther)) == (1, [0, 0])
 
 
 @pytest.mark.parametrize("width", [1, 2])
