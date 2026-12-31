@@ -1309,6 +1309,149 @@ def test_couplings_to_a_copy_of_a_port():
     assert_formats_agree(circuit)
 
 
+@pytest.mark.parametrize("assign_twice", [False, True])
+@pytest.mark.parametrize("result, format", [
+    (({0: {1: 7}, 1: {0: 7}}, {0: 1, 1: 2}), "sparse"),
+    (([[0, 7], [7, 0]], [[1], [2]]), "dense"),
+])
+def test_ports_with_the_same_name_keep_their_own_bit(result, format, assign_twice):
+    circuit = make_namesakes()
+    ctx = context.ModuleContext()
+    ctx.register_instance(circuit)
+    if assign_twice:
+        assert ctx.assign_global_indices() == 2
+    J, h = ctx.synthesize(format=format)
+    if format == "dense":
+        J, h = J.tolist(), h.tolist()
+    assert (J, h) == result
+    assert ctx.port_to_global == {circuit.left: 0, circuit.right: 1}
+    assert (circuit.left.global_index, circuit.right.global_index) == (0, 1)
+
+
+def make_namesakes():
+    circuit = psl.PCircuit(2, {"left": psl.Port("bit"), "right": psl.Port("bit")})
+    circuit.h = np.array([[1.0], [2.0]])
+    circuit.J = np.array([[0.0, 7.0], [7.0, 0.0]])
+    return circuit
+
+
+def test_interface_ports_with_the_same_name():
+    @psl.module
+    class Circuit:
+        left = psl.Port("bit")
+        right = psl.Port("bit")
+
+        def __init__(self):
+            self.bus1, self.bus2 = make_bus([1]), make_bus([2])
+            self.left.connect(self.bus1.port, psl.NoCopyConnection)
+            self.right.connect(self.bus2.port, psl.NoCopyConnection)
+
+    circuit = Circuit()
+    _, h = circuit.synthesize(format="dense")
+    assert h.ravel().tolist() == [1, 2]
+    assert_formats_agree(circuit)
+
+
+@pytest.mark.parametrize("make_end", [lambda port: port, copy.copy])
+@pytest.mark.parametrize("strategy, biases, weights", [
+    (psl.NoCopyConnection, [7], [[0]]),
+    (CustomSharedConnection, [7], [[0]]),
+    (psl.VanillaCopyConnection, [1, 2, 4], [[0, 7, 1], [7, 0, 1], [1, 1, 0]]),
+    (psl.WeightedCopyConnection(3), [1, 2, 4], [[0, 7, 3], [7, 0, 3], [3, 3, 0]]),
+])
+def test_connecting_to_both_ports_with_the_same_name(strategy, biases, weights, make_end):
+    def setup(self):
+        self.pair, self.bus = make_namesakes(), make_bus([4])
+        self.bus.port.connect(make_end(self.pair.left), strategy)
+        self.bus.port.connect(make_end(self.pair.right), strategy)
+
+    circuit = build(setup)
+    J, h = circuit.synthesize(format="dense")
+    assert h.ravel().tolist() == biases
+    assert J.tolist() == weights
+    assert_formats_agree(circuit)
+
+
+def test_connecting_two_ports_with_the_same_name():
+    circuit = make_namesakes()
+    circuit.left.connect(circuit.right, psl.VanillaCopyConnection)
+    ctx = context.ModuleContext()
+    ctx.register_instance(circuit)
+    assert ctx.synthesize() == ({0: {1: 8}, 1: {0: 8}}, {0: 1, 1: 2})
+
+
+class CallWhileCoupling(psl.VanillaCopyConnection):
+    """Calls a function each time that couplings are added."""
+
+    def __init__(self, function):
+        self.function = function
+
+    def synthesize_connection(self, *args, **kwargs):
+        self.function()
+        super().synthesize_connection(*args, **kwargs)
+
+
+def synthesize_with_part(part, function, format="sparse"):
+    """Synthesize a circuit in which a gate of the part is at index 3, and call a
+    function while its couplings are added."""
+    bus, bit = make_bus([1, 2]).port, make_bus([4]).port
+    bit.connect(part, CallWhileCoupling(function))
+    ctx = context.ModuleContext()
+    for port in (bus, bit, part):
+        ctx.register_instance(port.circuit)
+    J, h = ctx.synthesize(format=format)
+    assert [h[i] for i in range(4)] == [1, 2, 4, 8]
+    assert J[2][3] == J[3][2] == 1
+    assert ctx.port_to_global == {bus: 0, bit: 2, part: 3}
+    assert [port.global_index for port in (bus, bit, part)] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("format", ["sparse", "dense"])
+def test_synthesizing_a_part_while_adding_couplings(format):
+    """On its own, the part is at index 0."""
+    part, calls = make_bus([8]).port, []
+
+    def function():
+        calls.append(synthesize_part(part))
+        assert part.global_index == 3
+
+    synthesize_with_part(part, function, format)
+    assert calls == [{part: 0}]
+
+
+def test_synthesizing_parts_of_parts_while_adding_couplings():
+    part, extra, calls = make_bus([8]).port, make_bus([16]).port, []
+
+    def inner_function():
+        calls.append(synthesize_part(part))
+        assert (extra.global_index, part.global_index) == (0, 1)
+
+    def function():
+        calls.append(synthesize_part(extra, part))
+        assert part.global_index == 3
+
+    extra.connect(part, CallWhileCoupling(inner_function))
+    synthesize_with_part(part, function)
+    assert calls == [{part: 0}, {extra: 0, part: 1}]
+
+
+def test_synthesizing_a_part_that_fails_while_adding_couplings():
+    part, extra, calls = make_bus([8]).port, make_bus([16]).port, []
+
+    def fail():
+        calls.append(part.global_index)
+        raise RuntimeError
+
+    def function():
+        with pytest.raises(RuntimeError):
+            synthesize_part(extra, part)
+        calls.append(part.global_index)
+
+    extra.connect(part, CallWhileCoupling(fail))
+    synthesize_with_part(part, function)
+    assert calls == [1, 3]
+
+
 @pytest.mark.parametrize("width", [1, 2])
 def test_ports_leave_a_bus_without_going_through_all_others(monkeypatch, width):
     """Doing so for each port that leaves would make synthesis quadratic."""

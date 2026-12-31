@@ -276,11 +276,35 @@ class _IndexMap(dict):
         return count
 
 
+class _AssignedIndices:
+    """Tracks the ports of a circuit once their indices are final, while its
+    strategies add couplings."""
+
+    def __init__(self, ports):
+        self._ports = set(map(id, ports))  # not their copies, which are equal
+        self.outer_indices = None  # as in _IndexMap
+
+    def note_attribute(self, port, index):
+        if self.outer_indices is not None and id(port) in self._ports:
+            self.outer_indices.setdefault(port, port.global_index)
+
+
+@contextmanager
+def _notifying(tracker):
+    """Notify a tracker of each global_index that is set, while strategies run."""
+    trackers = _index_writes.trackers
+    _index_writes.trackers = (*trackers, tracker)
+    try:
+        yield
+    finally:
+        _index_writes.trackers = trackers
+
+
 @contextmanager
 def _keeping_outer_indices():
-    """If a strategy works with another circuit while it assigns indices, let the
-    ports that are in both circuits have their own indices back afterwards."""
-    outer = _index_writes.maps[-1] if _index_writes.maps else None
+    """If a strategy works with another circuit, let the ports that are in both
+    circuits have their own indices back afterwards."""
+    outer = _index_writes.trackers[-1] if _index_writes.trackers else None
     if outer is None or outer.outer_indices is not None:
         yield
         return
@@ -386,12 +410,8 @@ class ModuleContext:
             p.global_index = old
 
         changes, attributes = placed.changes, placed.attributes = {}, {}
-        maps = _index_writes.maps
-        _index_writes.maps = (*maps, placed)
-        try:
+        with _notifying(placed):
             port_count = strategy.assign_global_index(port, other, placed.end, placed)
-        finally:
-            _index_writes.maps = maps
         placed.changes = None
         placed.end = max(placed.end, port_count)
 
@@ -469,8 +489,9 @@ class ModuleContext:
         J_global = {} if format == "sparse" else np.zeros((total_ports, total_ports))
         h_global = {} if format == "sparse" else np.zeros((total_ports, 1))
 
-        self._process_instance_matrices(J_global, h_global, format)
-        self._process_connections(J_global, format)
+        with _notifying(_AssignedIndices(self.port_to_global)):
+            self._process_instance_matrices(J_global, h_global, format)
+            self._process_connections(J_global, format)
 
         return J_global, h_global
 

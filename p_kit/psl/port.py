@@ -8,10 +8,10 @@ from abc import ABC, abstractmethod
 
 
 class _IndexWrites(threading.local):
-    # What to notify of each global_index that is set in this thread: the index
-    # maps whose strategies are running. A strategy can synthesize another
-    # circuit, which has its own strategies. The innermost map comes last.
-    maps = ()
+    # What to notify of each global_index that is set in this thread: one tracker
+    # per circuit whose strategies are running. A strategy can synthesize another
+    # circuit, which has its own strategies. The innermost circuit comes last.
+    trackers = ()
 
 
 _index_writes = _IndexWrites()
@@ -96,7 +96,11 @@ class ConnectionStrategy(ABC):
         J_global: Union[Dict[int, Dict[int, float]], np.ndarray],
         format: str = "sparse",
     ) -> None:
-        """Dispatch to appropriate synthesis method based on format."""
+        """Dispatch to appropriate synthesis method based on format.
+
+        A strategy may also synthesize another module here, just as in
+        assign_global_index.
+        """
         if format == "sparse":
             self.synthesize_connection_sparse(source_idx, target_idx, J_global)
         else:
@@ -185,7 +189,7 @@ class Port:
     managing both local and global indices for matrix operations.
 
     Attributes:
-        name (str): Name identifier for the port
+        name (str): Name identifier for the port, which others may have too
         circuit (Any): Reference to the parent circuit
         index (int): Local index within the parent circuit
         global_index (int): Global index in the synthesized system
@@ -208,8 +212,8 @@ class Port:
 
     def __setattr__(self, name, value):
         if name == "global_index":
-            for index_map in _index_writes.maps:
-                index_map.note_attribute(self, value)
+            for tracker in _index_writes.trackers:
+                tracker.note_attribute(self, value)
         super().__setattr__(name, value)
 
     def __setstate__(self, state):
@@ -234,16 +238,18 @@ class Port:
 
     def __hash__(self):
         """
-        Generates a hash based on the combination of circuit reference and port name.
+        Generates a hash based on the circuit reference, port name and local index.
 
         Returns:
             int: Hash value for the port
         """
-        return hash((id(self.circuit), self.name))
+        return hash((id(self.circuit), self.name, self.index))
 
     def __eq__(self, other):
         """
-        Compares two ports for equality based on circuit reference and name.
+        Compares two ports for equality based on circuit reference, name and
+        local index. A port is equal to its copies, but not to another port of
+        the circuit that has the same name.
 
         Args:
             other (Port): Another port to compare with
@@ -253,7 +259,11 @@ class Port:
         """
         if not isinstance(other, Port):
             return False
-        return id(self.circuit) == id(other.circuit) and self.name == other.name
+        return (
+            id(self.circuit) == id(other.circuit)
+            and self.name == other.name
+            and self.index == other.index
+        )
 
     def connect(self, other_port: "Port", strategy: ConnectionStrategy):
         """
