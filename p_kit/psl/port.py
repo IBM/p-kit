@@ -44,7 +44,8 @@ class ConnectionStrategy(ABC):
         it is given the index of another port, their indices are merged, and
         otherwise a new index is ignored. Other ports can be placed or moved
         too, by setting their ``global_index`` as well as their entry in
-        ``port_to_global``.
+        ``port_to_global``. They then share each index on which they overlap
+        another port.
 
         Ports of different widths may overlap, e.g. a one-bit port on some bit
         of a wider one, and then stay aligned. As the bits of a port always have

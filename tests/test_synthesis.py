@@ -1032,3 +1032,132 @@ def test_one_bit_port_that_replaces_a_bus_takes_one_index():
 
     h = build_buses([[1], [2], [4, 8], [16]], link)
     assert sorted(h) == [1, 2, 4, 8, 16]
+
+
+class SetIndexConnection(CustomConnection):
+    """Gives any ports the indices it is told to."""
+
+    def __init__(self, indices, attribute=True, mapping=True):
+        self.indices, self.attribute, self.mapping = indices, attribute, mapping
+
+    def assign_global_index(self, source_port, target_port, port_count, port_to_global):
+        for port, index in self.indices:
+            if self.attribute:
+                port.global_index = index
+            if self.mapping:
+                port_to_global[port] = index
+        return max([port_count, *(index + port.width for port, index in self.indices)])
+
+
+BY_MAPPING_OR_ATTRIBUTE = pytest.mark.parametrize(
+    "how", [{}, {"attribute": False}, {"mapping": False}])
+
+
+@BY_MAPPING_OR_ATTRIBUTE
+@pytest.mark.parametrize("before, after, expected", [
+    # The second bus leaves the first one, and joins the third.
+    ([0, 0, 1, 2], {1: 1}, [1, 22, 40, 64]),
+    # The same downwards: the third bus joins the other two.
+    ([0, 0, 1, 2], {3: 1}, [5, 58, 64]),
+    # The third bus moves away while the second one comes.
+    ([0, 0, 1, 2], {1: 1, 3: 3}, [1, 22, 8, 32, 64]),
+    ([0, 0, 1, 2], {1: 2, 3: 0}, [33, 82, 4, 8]),
+    # Nothing stays at the index that the second bus leaves.
+    ([4, 0, 6, 2], {1: 1}, [4, 40, 64, 1, 2, 16]),
+    ([4, 0, 5, 2], {1: 1, 3: 3}, [4, 8, 32, 65, 18]),
+])
+def test_shifting_buses_across_each_other(before, after, expected, how):
+    """The buses share the indices on which they overlap, and no others."""
+
+    def link(end1, end2, *buses):
+        end1.connect(end2, SetIndexConnection(
+            [(end1, 0), (end2, 1), *((bus, 2 + x) for bus, x in zip(buses, before))]))
+        end2.connect(end1, SetIndexConnection(
+            [(buses[i], 2 + x) for i, x in after.items()], **how))
+
+    h = build_buses([[128], [256], [1, 2], [4, 8], [16], [32, 64]], link)
+    assert h == [128, 256, *expected]
+
+
+@BY_MAPPING_OR_ATTRIBUTE
+def test_moved_ports_share_the_indices_on_which_they_overlap(how):
+    """Compare random moves with the positions the strategies ask for."""
+    rng = random.Random(0)
+
+    for _ in range(50):
+        widths = [rng.choice((1, 2, 3, 5)) for _ in range(6)]
+        starts = [rng.randint(0, 9) for _ in widths]
+        moved = {i: max(0, starts[i] + rng.randint(-3, 3)) for i in rng.sample(range(6), 3)}
+        used = {start + bit for i, width in enumerate(widths)
+                for start in (starts[i], moved.get(i, starts[i])) for bit in range(width)}
+        expected = [0] * 22
+        biases = []
+        for i, width in enumerate(widths):
+            biases.append([8 ** i] * width)
+            for bit in range(width):
+                expected[moved.get(i, starts[i]) + bit] += 8 ** i
+        # Only an index that no port was ever given is kept without any port.
+        expected = [x for i, x in enumerate(expected) if x or i not in used]
+
+        def link(end1, end2, *buses):
+            end1.connect(end2, SetIndexConnection(
+                [*zip(buses, starts), (end1, 20), (end2, 21)]))
+            end2.connect(end1, SetIndexConnection(
+                [(buses[i], x) for i, x in moved.items()], **how))
+
+        assert build_buses([[0], [0], *biases], link) == expected
+
+
+def test_new_index_on_its_own_bits_is_ignored():
+    """The first bus keeps its index, as no other port has the new one."""
+
+    def link(bus1, bus2):
+        bus1.connect(bus2, AssignBothConnection)
+        bus2.connect(bus1, SetIndexConnection([(bus1, 1)]))
+
+    assert build_buses([[1, 2], [4, 8]], link) == [1, 2, 4, 8]
+
+
+@pytest.mark.parametrize("strategy", [CustomSharedConnection, psl.NoCopyConnection])
+def test_assigning_indices_again_changes_nothing(strategy):
+    def setup(self):
+        self.bits = [Bit() for _ in range(4)]
+        for i, bit in enumerate(self.bits):
+            setattr(self, f"bit{i}", bit)
+        self.bits[0].port.connect(self.bits[2].port, strategy)
+
+    ctx = build(setup)._context
+    first = ctx.assign_global_indices(), dict(ctx.port_to_global)
+    assert first[0] == 3
+    assert (ctx.assign_global_indices(), ctx.port_to_global) == first
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_ports_leave_a_bus_without_going_through_all_others(monkeypatch, width):
+    """Doing so for each port that leaves would make synthesis quadratic."""
+
+    def lookups(n):
+        end1, end2, bus, *ports = (make_bus([1] * w).port for w in [width] * 2 + [4] + [width] * n)
+        first = [(end1, 0), (end2, 2), (bus, 4), *((port, 4 + i % 3) for i, port in enumerate(ports))]
+        connections = [SetIndexConnection(first)]
+        connections += [SetIndexConnection([(port, 8 + 2 * i)]) for i, port in enumerate(ports)]
+        ctx = context.ModuleContext()
+        for port in (end1, end2, bus, *ports):
+            ctx.register_instance(port.circuit)
+        end1._connections = [(end2, connection) for connection in connections]
+
+        count = 0
+        real_hash = psl.Port.__hash__
+
+        def counting_hash(port):
+            nonlocal count
+            count += 1
+            return real_hash(port)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(psl.Port, "__hash__", counting_hash)
+            ctx.assign_global_indices()
+        assert len({port.global_index for port in ports}) == n
+        return count
+
+    assert lookups(80) < 2.5 * lookups(40)
