@@ -61,8 +61,8 @@ class ConnectionStrategy(ABC):
 
         A port that already has an index stays with the ports that share it. If
         it is given the index of another port, their indices are merged, and
-        otherwise a new index is ignored. Other ports can be placed or moved
-        too, by setting their ``global_index`` or their entry in
+        otherwise a new index is ignored. Other ports of the same module can be
+        placed or moved too, by setting their ``global_index`` or their entry in
         ``port_to_global``. They then share each index on which they overlap
         another port.
 

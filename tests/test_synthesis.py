@@ -1188,16 +1188,51 @@ def test_index_from_before_a_merge_leaves_no_gap(how):
     assert build_buses([[1], [2], [16], [4, 8]], link) == [7, 8, 16]
 
 
-def test_strategy_can_synthesize_another_module():
-    """The ports of that module don't end up in this one."""
-    other = build(lambda self: setattr(self, "bit", Bit()))
+def make_gate_module():
+    return build(lambda self: setattr(self, "gate", ANDGate()))
 
-    class SynthesizeOther(CustomSharedConnection):
+
+@pytest.mark.parametrize("use_other_ports", [
+    pytest.param(lambda other: other.synthesize(), id="module from before"),
+    pytest.param(lambda other: make_gate_module().synthesize(), id="new module"),
+    pytest.param(lambda other: (other._context.reset_indices(), other.synthesize()), id="reset"),
+    pytest.param(lambda other: setattr(other.gate.output, "global_index", 5), id="set index"),
+    pytest.param(lambda other: psl.Port("port", global_index=5), id="new port"),
+])
+def test_strategy_can_use_ports_of_other_circuits(use_other_ports):
+    """They don't end up in the circuit whose indices are being assigned."""
+    other = make_gate_module()
+
+    class UseOtherPorts(CustomSharedConnection):
         def assign_global_index(self, *args):
-            other.synthesize()
-            return super().assign_global_index(*args)
+            use_other_ports(other)
+            port_count = super().assign_global_index(*args)
+            use_other_ports(other)
+            return port_count
 
-    assert build_bits(2, lambda a, b: a.connect(b, SynthesizeOther)) == (1, [0, 0])
+    assert build_buses([[1], [2]], lambda a, b: a.connect(b, UseOtherPorts)) == [3]
+
+
+def test_strategy_can_synthesize_part_of_the_same_circuit():
+    """The indices that its ports have there don't count."""
+
+    class JoinTarget(CustomConnection):
+        def __init__(self, *ports):
+            self.ports = ports
+
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            part = context.ModuleContext()
+            for port in self.ports:
+                part.register_instance(port.circuit)
+            part.synthesize()
+            assert target.global_index != port_to_global[target]
+            source.global_index = port_to_global[source] = port_to_global[target]
+            return port_count
+
+    def link(bit1, bit2, bit3):
+        bit3.connect(bit1, JoinTarget(bit2, bit1))
+
+    assert build_buses([[1], [2], [4]], link) == [5, 2]
 
 
 @pytest.mark.parametrize("width", [1, 2])

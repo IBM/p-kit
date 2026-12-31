@@ -47,12 +47,14 @@ class _IndexMap(dict):
     update = MutableMapping.update
     setdefault = MutableMapping.setdefault
 
-    def __init__(self):
+    def __init__(self, circuit_ports=()):
         super().__init__()
+        self._circuit_ports = set(circuit_ports)
         # Every index given to a port -> width of the widest one.
         self.given: Dict[int, int] = {}
         self.end = 0  # the next free index
         self.changes = None  # ports a strategy changes -> their index before
+        self.attributes = {}  # ports -> the global_index a strategy sets
         # Disjoint regions in increasing order, including those that have moved.
         self._regions: List[_Region] = []
         self._starts: List[int] = []
@@ -90,10 +92,13 @@ class _IndexMap(dict):
             self.changes.setdefault(port, self.get(port))
 
     def note_attribute(self, port, index):
-        """Track that a strategy sets the global_index of a port."""
-        self._note_change(port)
-        if index is not None:
-            self.give(port, index)
+        """Track that a strategy sets the global_index of a port, unless the port
+        belongs to another circuit, e.g. one that the strategy builds."""
+        if port in self._circuit_ports or port in self:
+            self._note_change(port)
+            self.attributes[port] = index
+            if index is not None:
+                self.give(port, index)
 
     def give(self, port, index):
         """Record that a port was given an index, even if it doesn't keep it."""
@@ -291,13 +296,15 @@ class ModuleContext:
         ports = [p for inst in self.instances for p in self.get_circuit_ports(inst)]
 
         shared = defaultdict(list)
+        connected = []
         for port in ports:
             for other, strategy in port._connections:
+                connected.append(other)
                 if self._index_hook(strategy) is NoCopyConnection.assign_global_index:
                     shared[port].append(other)
                     shared[other].append(port)
 
-        placed = self.port_to_global = _IndexMap()
+        placed = self.port_to_global = _IndexMap(ports + connected)
 
         has_hooks = False
         for port in ports:
@@ -344,7 +351,7 @@ class ModuleContext:
         for p, old in zip(ends, before):
             p.global_index = old
 
-        changes = placed.changes = {}
+        changes, attributes = placed.changes, placed.attributes = {}, {}
         with _reporting_index_writes(placed.note_attribute):
             port_count = strategy.assign_global_index(port, other, placed.end, placed)
         placed.changes = None
@@ -352,7 +359,10 @@ class ModuleContext:
 
         def written(p, old):
             """The index the strategy gave a port, as attribute or in the map."""
-            return p.global_index if p.global_index != old else placed.get(p, old)
+            # The attribute itself may have changed since, e.g. if the strategy
+            # has synthesized another module with that port.
+            new = attributes.get(p)
+            return placed.get(p, old) if new in (None, old) else new
 
         given = [written(p, old) for p, old in zip(ends, before)]
         moves, lifted, to_merge = {}, [], []
