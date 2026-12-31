@@ -1,3 +1,5 @@
+import numpy as np
+
 from .base import Backend
 
 try:
@@ -22,6 +24,18 @@ class CupyBackend(Backend):
     @property
     def xp(self):
         return cp
+
+    @property
+    def float_dtype(self):
+        if self.dtype is None:
+            return np.dtype(np.float64)
+        return np.promote_types(self.dtype, np.float32)
+
+    @property
+    def state_dtype(self):
+        if self.dtype is not None and np.dtype(self.dtype).kind in "ub":
+            return self.float_dtype
+        return self.dtype
 
     def asarray(self, array, dtype=None):
         return cp.asarray(array, dtype=dtype if dtype is not None else self.dtype)

@@ -52,6 +52,19 @@ class TorchBackend(Backend):
     def xp(self):
         return torch
 
+    @property
+    def _resolved_dtype(self):
+        return self.dtype if self.dtype is not None else torch.get_default_dtype()
+
+    @property
+    def float_dtype(self):
+        return torch.promote_types(self._resolved_dtype, torch.float32)
+
+    @property
+    def state_dtype(self):
+        dtype = self._resolved_dtype
+        return dtype if dtype.is_signed else self.float_dtype
+
     def asarray(self, array, dtype=None):
         return torch.as_tensor(
             array, dtype=dtype if dtype is not None else self.dtype,
@@ -80,6 +93,11 @@ class TorchBackend(Backend):
         if self.rng_device != self.torch_device:
             x = x.to(self.torch_device)
         return x
+
+    def permutation(self, generator, n):
+        return torch.randperm(
+            n, generator=generator, device=self.rng_device
+        ).tolist()
 
     def to_numpy(self, array):
         return array.cpu().numpy()

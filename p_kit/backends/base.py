@@ -1,6 +1,8 @@
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
 
+import numpy as np
+
 
 class Backend(ABC):
     """Adapter between the CSD solver algorithm and a specific array
@@ -40,6 +42,20 @@ class Backend(ABC):
     def xp(self):
         """The array-library namespace (numpy, cupy, torch, ...)."""
 
+    @property
+    def float_dtype(self):
+        """Dtype for fractional quantities such as probabilities. Backends
+        whose dtype may be an integer or half-precision type widen it here to
+        at least float32, and resolve an unspecified dtype to the library's
+        default, so that all operands of a calculation share one dtype."""
+        return getattr(self, "dtype", None)
+
+    @property
+    def state_dtype(self):
+        """Dtype for stored +/-1 states: the backend's own, or float_dtype
+        if that can't hold -1 (unsigned integers and booleans)."""
+        return getattr(self, "dtype", None)
+
     @abstractmethod
     def asarray(self, array, dtype=None):
         """Host array/circuit data -> backend-native array."""
@@ -57,6 +73,13 @@ class Backend(ABC):
     @abstractmethod
     def random(self, generator, shape, dtype=None):
         """Draw uniform [0, 1) samples of `shape` from `generator`."""
+
+    def permutation(self, generator, n):
+        """Random order of range(n) drawn from `generator`, as a host-side
+        sequence of ints (it drives Python-level indexing). The default
+        argsorts uniform draws, for libraries whose generator has no
+        permutation method (e.g. CuPy)."""
+        return np.argsort(self.to_numpy(self.random(generator, (n,)))).tolist()
 
     @abstractmethod
     def to_numpy(self, array):

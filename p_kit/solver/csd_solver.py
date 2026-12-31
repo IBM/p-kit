@@ -21,7 +21,9 @@ def _validate_initial_state(initial_state, n_pbits):
     if not np.all((state == -1) | (state == 1)):
         raise ValueError("initial_state must contain only -1 or +1")
 
-    return state
+    # Floats, whatever the caller passed: unsigned integers can't be negated
+    # and a compiled step can't multiply integers by J.
+    return state.astype(float)
 
 
 def _make_step(xp):
@@ -40,7 +42,9 @@ def _make_step(xp):
         field = m @ J
         I = I_scale * (field + h_eff)
         s = xp.exp(-dt * xp.exp(-m * (I + threshold)))
-        m = m * xp.sign(s - rnd)
+        # Not m * sign(s - rnd): a draw equal to s would set the spin to 0,
+        # and it could never leave that state.
+        m = xp.where(s >= rnd, m, -m)
         return m, I
     return _csd_step
 
@@ -93,6 +97,7 @@ class CaSuDaSolver(Solver):
         self.cache_J = cache_J
         self._J_cache = None
         self._J_cache_key = None
+        self._J_cache_source = (None, None)
         self._step = self.backend.compile(_make_step(self.backend.xp))
 
         # use_sparse/reuse_buffers/cache_static, plus use_numba below, power
@@ -120,29 +125,41 @@ class CaSuDaSolver(Solver):
         self._static_Jsparse = None
         self._static_anneal = None
         self._static_anneal_key = None
+        self._static_anneal_func = None
 
     def clear_cache(self):
         self._J_cache = self._J_cache_key = None
+        self._J_cache_source = (None, None)
         self._static_J = self._static_Jsparse = None
         self._static_anneal = self._static_anneal_key = None
+        self._static_anneal_func = None
 
     def _get_J(self, c):
+        dtype = self.backend.float_dtype
+
         if not self.cache_J:
-            return self.backend.asarray(c.J)
+            return self.backend.asarray(c.J, dtype=dtype)
 
-        key = (id(c), id(c.J), c.J.shape, getattr(c, '_j_version', 0))
+        # dtype can change between calls: it may follow Torch's default.
+        key = (dtype, c.J.shape, getattr(c, '_j_version', 0))
+        # Keep the objects, not their id(), which a new object can get once
+        # they are deleted.
+        circuit, J = self._J_cache_source
 
-        if self._J_cache is None or key != self._J_cache_key:
-            self._J_cache = self.backend.asarray(c.J)
+        if circuit is not c or J is not c.J or key != self._J_cache_key:
+            self._J_cache = self.backend.asarray(c.J, dtype=dtype)
             self._J_cache_key = key
+            self._J_cache_source = (c, c.J)
 
         return self._J_cache
 
     def _get_static_J(self, c):
+        # Numba and SciPy's sparse arrays don't support every weight dtype.
+        dtype = self.backend.float_dtype
         if not self.cache_static:
-            J = np.asarray(c.J)
+            J = np.asarray(c.J, dtype=dtype)
         elif self._static_J is None:
-            self._static_J = np.asarray(c.J).copy()
+            self._static_J = np.array(c.J, dtype=dtype)
             J = self._static_J
         else:
             J = self._static_J
@@ -158,8 +175,9 @@ class CaSuDaSolver(Solver):
         return self._static_Jsparse
 
     def _get_static_anneal(self, func):
-        key = (id(func), self.Nt, float(self.i0))
-        if self.cache_static and self._static_anneal is not None \
+        key = (self.Nt, float(self.i0))
+        # Not part of the key: comparing functions with == may run user code.
+        if self.cache_static and self._static_anneal_func is func \
                 and key == self._static_anneal_key:
             return self._static_anneal
 
@@ -167,6 +185,7 @@ class CaSuDaSolver(Solver):
         if self.cache_static:
             self._static_anneal = a
             self._static_anneal_key = key
+            self._static_anneal_func = func
         return a
 
     def _solve_final_fast(self, c, annealing_func, n_shots, bias_func,
@@ -176,20 +195,21 @@ class CaSuDaSolver(Solver):
         overhead the generic path still has (via numba), or just storage
         (the eager sparse-only path, when bias_func rules numba out)."""
         n = c.n_pbits
-        h = np.asarray(c.h).reshape(-1)
+        h = np.asarray(c.h, dtype=self.backend.float_dtype).reshape(-1)
         J = self._get_static_J(c)
         anneal = self._get_static_anneal(annealing_func)
         threshold = float(np.arctanh(self.expected_mean))
 
         if initial_state is None:
-            m = np.sign(0.5 - self.random((n_shots, n)))
+            m = self.random_spins((n_shots, n), dtype=self.backend.float_dtype)
         else:
             state = _validate_initial_state(initial_state, n)
             m = np.tile(state, (n_shots, 1))
 
         if self.use_numba and bias_func is None:
             rnd = np.asarray(self.random((self.Nt, n_shots, n)))
-            tmp = self.backend.buffer("tmp", (n_shots, n)) \
+            tmp = self.backend.buffer(
+                "tmp", (n_shots, n), dtype=self.backend.float_dtype) \
                 if self.reuse_buffers else np.empty((n_shots, n))
 
             if self.use_sparse:
@@ -204,7 +224,8 @@ class CaSuDaSolver(Solver):
 
             return m[0] if n_shots == 1 else m
 
-        m_filt = self.backend.buffer("m_filt", (n_shots, n)) \
+        m_filt = self.backend.buffer(
+            "m_filt", (n_shots, n), dtype=self.backend.float_dtype) \
             if self.reuse_buffers else np.empty((n_shots, n))
         m_filt.fill(0)
 
@@ -216,7 +237,7 @@ class CaSuDaSolver(Solver):
             field = J.dot(m.T).T if self.use_sparse else m @ J
             I = anneal[run] * (field + h_eff)
             s = np.exp(-self.dt * np.exp(-m * (I + threshold)))
-            m = m * np.sign(s - self.random((n_shots, n)))
+            m = np.where(s >= self.random((n_shots, n)), m, -m)
             m_filt = (1 - self.tau) * m_filt + self.tau * m
 
         return m[0] if n_shots == 1 else m
@@ -272,54 +293,75 @@ class CaSuDaSolver(Solver):
             )
 
         if return_final and (self.use_numba or self.use_sparse):
-            return self._solve_final_fast(
+            return self.backend.asarray(self._solve_final_fast(
                 c, annealing_func, n_shots, bias_func, initial_state
-            )
+            ), dtype=self.backend.state_dtype)
 
         # credit: https://www.purdue.edu/p-bit/blog.html
         backend = self.backend
         xp = backend.xp
         n_pbits = c.n_pbits
+        # The backend's dtype may be an integer or half-precision type, which
+        # suits the +/-1 states but would truncate the annealing scale or round
+        # a probability near 1 up to 1. Everything else uses this wider dtype.
+        dtype = backend.float_dtype
+        # bias_func gets the dtype of the stored states, so that Torch hooks can
+        # combine m and m_filt with their own arrays, unless that dtype can't
+        # hold a fractional m_filt.
+        hook_dtype = backend.state_dtype
+        if backend.asarray(0.5, dtype=hook_dtype) != 0.5:
+            hook_dtype = dtype
 
         J = self._get_J(c)
-        h = backend.asarray(c.h).reshape(-1)  # Ensure h is 1D for proper broadcasting
+        h = backend.asarray(c.h, dtype=dtype).reshape(-1)  # Ensure h is 1D for proper broadcasting
         threshold = float(np.arctanh(self.expected_mean))
         tau = self.tau
 
         with backend.no_grad():
             # m is (n_shots, n_pbits) — works for n_shots=1 too
             if not return_final:
-                all_m = backend.zeros((self.Nt, n_shots, n_pbits))
-                all_I = backend.zeros((self.Nt, n_pbits))
-                all_mfilt = backend.zeros((self.Nt, n_shots, n_pbits))
-                E = backend.zeros((self.Nt,))
+                all_m = backend.zeros((self.Nt, n_shots, n_pbits), dtype=backend.state_dtype)
+                all_I = backend.zeros((self.Nt, n_pbits), dtype=dtype)
+                if return_filtered:
+                    all_mfilt = backend.zeros((self.Nt, n_shots, n_pbits), dtype=dtype)
+                E = backend.zeros((self.Nt,), dtype=dtype)
 
             if initial_state is None:
-                m = xp.sign(0.5 - self.random((n_shots, n_pbits)))
+                m = self.random_spins((n_shots, n_pbits), dtype=dtype)
             else:
                 state = _validate_initial_state(initial_state, n_pbits)
                 if n_shots > 1:
                     state = np.tile(state, (n_shots, 1))
-                m = backend.asarray(state)
+                m = backend.asarray(state, dtype=dtype)
 
             # Filtered companion state (leaky integrator). Holds step (run-1) when
             # bias_func is evaluated, giving the hook temporal memory of the past.
-            m_filt = backend.zeros((n_shots, n_pbits))
+            m_filt = backend.zeros((n_shots, n_pbits), dtype=dtype)
 
             for run in range(self.Nt):
-                h_eff = h if bias_func is None else backend.asarray(bias_func(run, m, m_filt))
-                I_scale = backend.asarray(annealing_func(self, run))
-                rnd = self.random((n_shots, n_pbits))
+                h_eff = h if bias_func is None else backend.asarray(
+                    bias_func(
+                        run,
+                        backend.asarray(m, dtype=hook_dtype),
+                        backend.asarray(m_filt, dtype=hook_dtype),
+                    ),
+                    dtype=dtype,
+                )
+                I_scale = backend.asarray(annealing_func(self, run), dtype=dtype)
+                rnd = self.random((n_shots, n_pbits), dtype=dtype)
 
                 m, I = self._step(m, J, h_eff, I_scale, threshold, self.dt, rnd)
+
+                if bias_func is not None or return_filtered:
+                    m_filt = (1 - tau) * m_filt + tau * m
 
                 if return_final:
                     continue
 
-                m_filt = (1 - tau) * m_filt + tau * m
                 all_m[run] = m
                 all_I[run] = I[0]
-                all_mfilt[run] = m_filt
+                if return_filtered:
+                    all_mfilt[run] = m_filt
                 # Energy of shot 0 in the landscape actually sampled this step. Use
                 # the shot-0 slice of h_eff so E stays consistent with all_I when a
                 # bias_func is active (otherwise E would describe the static-h
@@ -329,11 +371,16 @@ class CaSuDaSolver(Solver):
                 E[run] = self.i0 * (m[0] @ h0 + 0.5 * ((m[0] @ J) @ m[0]))
 
             if return_final:
-                return backend.to_numpy(m if n_shots > 1 else m[0])
+                # Same dtype as the all_m trajectory.
+                return backend.to_numpy(
+                    backend.asarray(m if n_shots > 1 else m[0],
+                                    dtype=backend.state_dtype)
+                )
 
             all_I = backend.to_numpy(all_I)
             all_m = backend.to_numpy(all_m)
-            all_mfilt = backend.to_numpy(all_mfilt)
+            if return_filtered:
+                all_mfilt = backend.to_numpy(all_mfilt)
             E = backend.to_numpy(E)
 
         if n_shots == 1:

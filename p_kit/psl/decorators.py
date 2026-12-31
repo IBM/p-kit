@@ -158,14 +158,16 @@ def pcircuit(n_pbits: int) -> Callable[[Type[T]], Type[T]]:
                         raise ValueError(
                             f"h matrix must have shape ({n_pbits}, 1), got {cls.h.shape}"
                         )
-                    self.h = cls.h
+                    # Own float copy: cls.h is shared by every instance,
+                    # and an integer array would truncate later edits.
+                    self.h = np.array(cls.h, dtype=float)
 
                 if hasattr(cls, "J"):
                     if cls.J.shape != (n_pbits, n_pbits):
                         raise ValueError(
                             f"J matrix must have shape ({n_pbits}, {n_pbits}), got {cls.J.shape}"
                         )
-                    self.J = cls.J
+                    self.J = np.array(cls.J, dtype=float)
 
         return WrappedCircuit
 
