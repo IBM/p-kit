@@ -1213,26 +1213,100 @@ def test_strategy_can_use_ports_of_other_circuits(use_other_ports):
     assert build_buses([[1], [2]], lambda a, b: a.connect(b, UseOtherPorts)) == [3]
 
 
-def test_strategy_can_synthesize_part_of_the_same_circuit():
-    """The indices that its ports have there don't count."""
+def synthesize_part(*ports):
+    """Synthesize a circuit with only some of the gates."""
+    part = context.ModuleContext()
+    for port in ports:
+        part.register_instance(port.circuit)
+    part.synthesize()
+    return part.port_to_global
 
-    class JoinTarget(CustomConnection):
-        def __init__(self, *ports):
-            self.ports = ports
+
+@pytest.mark.parametrize("read", [
+    lambda port, port_to_global: port.global_index,
+    lambda port, port_to_global: port_to_global[port],
+])
+@pytest.mark.parametrize("same_strategy", [True, False])
+def test_synthesizing_a_part_keeps_the_indices_of_its_ports(same_strategy, read):
+    """The bit is at index 1, but at index 0 on its own."""
+
+    class SynthesizePart(CustomConnection):
+        def __init__(self, port):
+            self.port = port
 
         def assign_global_index(self, source, target, port_count, port_to_global):
-            part = context.ModuleContext()
-            for port in self.ports:
-                part.register_instance(port.circuit)
-            part.synthesize()
-            assert target.global_index != port_to_global[target]
-            source.global_index = port_to_global[source] = port_to_global[target]
+            assert synthesize_part(self.port) == {self.port: 0}
             return port_count
 
-    def link(bit1, bit2, bit3):
-        bit3.connect(bit1, JoinTarget(bit2, bit1))
+    class JoinTarget(CustomConnection):
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            if same_strategy:
+                assert synthesize_part(target) == {target: 0}
+            source.global_index = port_to_global[source] = read(target, port_to_global)
+            return port_count
 
-    assert build_buses([[1], [2], [4]], link) == [5, 2]
+    def link(bus, spare, bit, single):
+        bus.connect(spare, SetIndexConnection([(bus, 0), (bit, 1), (spare, 2)]))
+        spare.connect(bus, SynthesizePart(bit))
+        single.connect(bit, JoinTarget)
+
+    assert build_buses([[1, 2], [4, 8], [32], [16]], link) == [1, 50, 4, 8]
+
+
+def test_indices_are_kept_if_synthesizing_a_part_fails():
+    class Fail(CustomConnection):
+        def assign_global_index(self, *args):
+            raise RuntimeError
+
+    class TryPart(CustomConnection):
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            with pytest.raises(RuntimeError):
+                synthesize_part(target, broken)
+            assert target.global_index == port_to_global[target] == 1
+            return port_count
+
+    broken = make_bus([1]).port
+    broken.connect(make_bus([1]).port, Fail)
+
+    def link(bit1, bit2, bit3):
+        bit1.connect(bit2, AssignBothConnection)
+        bit3.connect(bit2, TryPart)
+
+    assert build_buses([[1], [2], [4]], link) == [1, 2, 4]
+
+
+def test_writing_to_a_copy_of_a_port_has_no_effect():
+    """The copy is equal to the port, but not part of the circuit."""
+
+    class WriteToCopy(CustomSharedConnection):
+        def assign_global_index(self, source, target, port_count, port_to_global):
+            port_count = super().assign_global_index(source, target, port_count, port_to_global)
+            copy.copy(source).global_index = 1
+            return port_count
+
+    assert build_buses([[1], [2]], lambda a, b: a.connect(b, WriteToCopy)) == [3]
+
+
+@pytest.mark.parametrize("link, expected", [
+    (lambda a, b, c: a.connect(copy.copy(b), psl.NoCopyConnection), [3, 4]),
+    (lambda a, b, c: a.connect(copy.copy(b), CustomSharedConnection), [3, 4]),
+    (lambda a, b, c: a.connect(b, SetIndexConnection(
+        [(a, 0), (b, 1), (copy.copy(c), 0)], attribute=False)), [5, 2]),
+])
+def test_copy_of_a_port_stands_for_it(link, expected):
+    """In a connection, or as key of the mapping."""
+    assert build_buses([[1], [2], [4]], link) == expected
+
+
+def test_couplings_to_a_copy_of_a_port():
+    def setup(self):
+        self.bit1, self.bit2 = Bit(), Bit()
+        self.bit1.port.connect(copy.copy(self.bit2.port), psl.VanillaCopyConnection)
+
+    circuit = build(setup)
+    J, _ = circuit.synthesize(format="dense")
+    assert J.tolist() == [[0, 1], [1, 0]]
+    assert_formats_agree(circuit)
 
 
 @pytest.mark.parametrize("width", [1, 2])

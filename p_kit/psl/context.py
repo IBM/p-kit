@@ -1,8 +1,9 @@
 from .port import *
-from .port import _add_coupling_sparse, _reporting_index_writes
+from .port import _add_coupling_sparse, _index_writes
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import MutableMapping
+from contextlib import contextmanager
 from functools import partial
 from operator import is_
 from typing import Dict, List, Tuple, Union, Any
@@ -49,12 +50,18 @@ class _IndexMap(dict):
 
     def __init__(self, circuit_ports=()):
         super().__init__()
-        self._circuit_ports = set(circuit_ports)
+        # The ports themselves, as a copy of a port is equal to it.
+        self._originals: Dict[Port, Port] = {}
+        for port in circuit_ports:
+            self._originals.setdefault(port, port)
         # Every index given to a port -> width of the widest one.
         self.given: Dict[int, int] = {}
         self.end = 0  # the next free index
         self.changes = None  # ports a strategy changes -> their index before
         self.attributes = {}  # ports -> the global_index a strategy sets
+        # While a strategy synthesizes another circuit: ports that are also in
+        # there -> their global_index before.
+        self.outer_indices = None
         # Disjoint regions in increasing order, including those that have moved.
         self._regions: List[_Region] = []
         self._starts: List[int] = []
@@ -66,6 +73,7 @@ class _IndexMap(dict):
     def __setitem__(self, port, index):
         if index == self.get(port):
             return
+        port = self._originals.setdefault(port, port)
         self._note_change(port)
         self.give(port, index)
         super().__setitem__(port, index)
@@ -89,12 +97,20 @@ class _IndexMap(dict):
 
     def _note_change(self, port):
         if self.changes is not None:
-            self.changes.setdefault(port, self.get(port))
+            self.changes.setdefault(self.original(port), self.get(port))
+
+    def original(self, port):
+        """The port of this circuit that a port is a copy of, or else itself."""
+        return self._originals.get(port, port)
 
     def note_attribute(self, port, index):
-        """Track that a strategy sets the global_index of a port, unless the port
-        belongs to another circuit, e.g. one that the strategy builds."""
-        if port in self._circuit_ports or port in self:
+        """Track that a strategy is about to set the global_index of a port,
+        unless the port is a copy or belongs to another circuit."""
+        if self._originals.get(port) is not port:
+            return
+        if self.outer_indices is not None:
+            self.outer_indices.setdefault(port, port.global_index)
+        else:
             self._note_change(port)
             self.attributes[port] = index
             if index is not None:
@@ -260,6 +276,23 @@ class _IndexMap(dict):
         return count
 
 
+@contextmanager
+def _keeping_outer_indices():
+    """If a strategy works with another circuit while it assigns indices, let the
+    ports that are in both circuits have their own indices back afterwards."""
+    outer = _index_writes.maps[-1] if _index_writes.maps else None
+    if outer is None or outer.outer_indices is not None:
+        yield
+        return
+    outer.outer_indices = {}
+    try:
+        yield
+    finally:
+        for port, index in outer.outer_indices.items():
+            port.global_index = index
+        outer.outer_indices = None
+
+
 class ModuleContext:
     def __init__(self):
         self.instances: List[Any] = []
@@ -275,6 +308,7 @@ class ModuleContext:
         for instance in submodule._context.instances:
             self.register_instance(instance)
 
+    @_keeping_outer_indices()
     def reset_indices(self):
         """Reset all global indices before synthesis."""
         for port in self.port_to_global:  # some may be in no registered instance
@@ -284,7 +318,7 @@ class ModuleContext:
                 port.global_index = None
         self.port_to_global.clear()
 
-    @_reporting_index_writes(None)  # in case a strategy synthesizes a module
+    @_keeping_outer_indices()
     def assign_global_indices(self) -> int:
         """Assigns global indices to all ports in registered instances, afresh.
 
@@ -295,16 +329,16 @@ class ModuleContext:
         self.reset_indices()
         ports = [p for inst in self.instances for p in self.get_circuit_ports(inst)]
 
+        connected = [other for port in ports for other, _ in port._connections]
+        placed = self.port_to_global = _IndexMap(ports + connected)
+
         shared = defaultdict(list)
-        connected = []
         for port in ports:
             for other, strategy in port._connections:
-                connected.append(other)
                 if self._index_hook(strategy) is NoCopyConnection.assign_global_index:
+                    other = placed.original(other)
                     shared[port].append(other)
                     shared[other].append(port)
-
-        placed = self.port_to_global = _IndexMap(ports + connected)
 
         has_hooks = False
         for port in ports:
@@ -346,21 +380,23 @@ class ModuleContext:
         they stay with those.
         """
         placed = self.port_to_global
-        ends = (port, other)
+        ends = port, other = placed.original(port), placed.original(other)
         before = [placed.get(p) for p in ends]
         for p, old in zip(ends, before):
             p.global_index = old
 
         changes, attributes = placed.changes, placed.attributes = {}, {}
-        with _reporting_index_writes(placed.note_attribute):
+        maps = _index_writes.maps
+        _index_writes.maps = (*maps, placed)
+        try:
             port_count = strategy.assign_global_index(port, other, placed.end, placed)
+        finally:
+            _index_writes.maps = maps
         placed.changes = None
         placed.end = max(placed.end, port_count)
 
         def written(p, old):
             """The index the strategy gave a port, as attribute or in the map."""
-            # The attribute itself may have changed since, e.g. if the strategy
-            # has synthesized another module with that port.
             new = attributes.get(p)
             return placed.get(p, old) if new in (None, old) else new
 
@@ -409,6 +445,7 @@ class ModuleContext:
     def get_circuit_ports(self, instance) -> List[Port]:
         return [port for name, port in vars(instance).items() if isinstance(port, Port)]
 
+    @_keeping_outer_indices()
     def synthesize(self, format: str = "sparse") -> Union[
         Tuple[Dict[int, Dict[int, float]], Dict[int, float]],
         Tuple[np.ndarray, np.ndarray],
@@ -497,14 +534,15 @@ class ModuleContext:
                     connections[key] = (port, other_port, strategy)
 
         for port, other_port, strategy in connections.values():
-            if other_port.global_index is None:
+            start, other_start = map(self.port_to_global.get, (port, other_port))
+            if other_start is None:
                 continue
-            if port.global_index == other_port.global_index:
+            if start == other_start:
                 continue  # one p-bit: a self-coupling has no effect
             for bit in range(port.width):
                 strategy.synthesize_connection(
-                    port.global_index + bit,
-                    other_port.global_index + bit,
+                    start + bit,
+                    other_start + bit,
                     J_global,
                     format,
                 )

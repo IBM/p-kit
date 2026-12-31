@@ -1,6 +1,5 @@
 import threading
 import numpy as np
-from contextlib import contextmanager
 from typing import Type, Union, TypeVar, Callable, Dict, List, Set, Tuple, Any
 from dataclasses import dataclass, field
 from collections import defaultdict
@@ -9,20 +8,13 @@ from abc import ABC, abstractmethod
 
 
 class _IndexWrites(threading.local):
-    report = None  # called with a port and the global_index it is about to get
+    # What to notify of each global_index that is set in this thread: the index
+    # maps whose strategies are running. A strategy can synthesize another
+    # circuit, which has its own strategies. The innermost map comes last.
+    maps = ()
 
 
 _index_writes = _IndexWrites()
-
-
-@contextmanager
-def _reporting_index_writes(report):
-    """Have each global_index that is set in this thread reported."""
-    previous, _index_writes.report = _index_writes.report, report
-    try:
-        yield
-    finally:
-        _index_writes.report = previous
 
 
 def _add_coupling_sparse(J_global, i, j, weight):
@@ -65,6 +57,9 @@ class ConnectionStrategy(ABC):
         placed or moved too, by setting their ``global_index`` or their entry in
         ``port_to_global``. They then share each index on which they overlap
         another port.
+
+        A strategy may also synthesize another module. Ports that are part of
+        both keep the index that they have here.
 
         Ports of different widths may overlap, e.g. a one-bit port on some bit
         of a wider one, and then stay aligned. As the bits of a port always have
@@ -212,8 +207,9 @@ class Port:
     _connections: List = field(default_factory=list)
 
     def __setattr__(self, name, value):
-        if name == "global_index" and _index_writes.report is not None:
-            _index_writes.report(self, value)
+        if name == "global_index":
+            for index_map in _index_writes.maps:
+                index_map.note_attribute(self, value)
         super().__setattr__(name, value)
 
     def __setstate__(self, state):
