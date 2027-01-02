@@ -13,13 +13,17 @@ def execute(solver, circuit, annealing, n_shots, n_last_samples=50, n_jobs=-1):
     Returns an array of shape ``(n_shots * n_last_samples, n_pbits)`` holding
     the last ``n_last_samples`` states of every shot, final state included.
     """
-    if not 0 <= n_last_samples <= solver.Nt:
-        raise ValueError(
-            f"n_last_samples must be between 0 and Nt ({solver.Nt}), "
-            f"got {n_last_samples}"
-        )
-    # Index from the start: a negative slice would return everything for 0.
-    first = solver.Nt - n_last_samples
+    if n_last_samples < 0:
+        raise ValueError(f"n_last_samples must be non-negative, got {n_last_samples}")
+
+    def last_samples(trajectory):
+        # A fallback solver can return a trajectory with a different Nt.
+        n_steps = trajectory.shape[0]
+        if n_last_samples > n_steps:
+            raise ValueError(
+                f"n_last_samples ({n_last_samples}) exceeds the trajectory length ({n_steps})"
+            )
+        return trajectory[n_steps - n_last_samples:]
 
     def job(seed):
         shot_solver = solver.copy()
@@ -28,14 +32,14 @@ def execute(solver, circuit, annealing, n_shots, n_last_samples=50, n_jobs=-1):
         if seed is not None:
             shot_solver.reseed(seed)
         _, time_points, _ = shot_solver.solve(circuit.copy(), annealing_func=annealing)
-        return time_points[first:, :]
+        return last_samples(time_points)
 
     if solver.backend.prefers_vectorized_shots:
         all_m = solver.solve(circuit, annealing_func=annealing, n_shots=n_shots)
         if n_shots == 1:
             _, time_points, _ = all_m
-            return time_points[first:, :]
-        samples = all_m[first:]  # (n_last_samples, n_shots, n_pbits)
+            return last_samples(time_points)
+        samples = last_samples(all_m)  # (n_last_samples, n_shots, n_pbits)
         return samples.transpose(1, 0, 2).reshape(n_shots * n_last_samples, circuit.n_pbits)
 
     # One independent seed per shot, derived from the solver's seed so that

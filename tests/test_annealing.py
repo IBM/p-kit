@@ -4,6 +4,7 @@ import pytest
 from p_kit.backends import NumpyBackend
 from p_kit.psl.gates import ANDGate
 from p_kit.solver import CaSuDaSolver, GibbsSolver, annealing
+from p_kit.solver.spd_solver import SPDSolver
 
 N_SHOTS = 8
 N_LAST = 10
@@ -58,6 +59,20 @@ def test_execute_returns_the_last_samples(cls, n_last):
     expected.reseed(int(np.random.default_rng(42).integers(2**63)))
     _, all_m, _ = expected.solve(ANDGate())
     np.testing.assert_array_equal(samples, all_m[20 - n_last:])
+
+
+@pytest.mark.parametrize("fallback_nt, n_last", [(30, 0), (30, 5), (30, 25), (10, 5)])
+def test_execute_returns_tail_of_fallback_trajectory(fallback_nt, n_last):
+    fallback = GibbsSolver(Nt=fallback_nt, dt=0.1667, i0=0.9, seed=7)
+    solver = SPDSolver(Nt=20, max_condition=1.0, fall_back_solver=fallback,
+                       verbose=False)
+    _, trajectory, _ = fallback.copy().solve(ANDGate())
+
+    with pytest.warns(RuntimeWarning, match="falling back to GibbsSolver"):
+        samples = annealing.execute(solver, ANDGate(), annealing.constant, n_shots=1,
+                                    n_last_samples=n_last, n_jobs=1)
+
+    np.testing.assert_array_equal(samples, trajectory[fallback_nt - n_last:])
 
 
 @pytest.mark.parametrize("n_shots", [1, 3])
