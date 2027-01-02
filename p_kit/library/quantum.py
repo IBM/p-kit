@@ -55,13 +55,11 @@ class TransverseFieldIsing(PCircuit):
         # gamma=0 means classical limit (no inter-replica coupling).
         if gamma > 0:
             K = -0.5 * np.log(np.tanh(beta * gamma / R))
-            seen = set()
+            # The ring has R bonds. With R=2 both join the same two replicas,
+            # so they add up to 2K. With R=1 the bond joins a p-bit to itself,
+            # which only shifts the energy: fill_diagonal removes it below.
             for tau in range(R):
                 tau_next = (tau + 1) % R
-                pair = (min(tau, tau_next), max(tau, tau_next))
-                if pair in seen:
-                    continue
-                seen.add(pair)
                 idx = np.arange(n)
                 J[tau * n + idx, tau_next * n + idx] += K
                 J[tau_next * n + idx, tau * n + idx] += K
